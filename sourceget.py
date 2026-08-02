@@ -368,6 +368,58 @@ def match(query: str, identity: str) -> bool:
 
 
 @dataclass
+class Drift:
+    """Where the Registry and the disk disagree. Reported, never repaired
+    implicitly: a Lookup answered from a stale Registry is a confident wrong
+    answer, and only scan is allowed to resolve one."""
+
+    unclassified: list[str]  # on disk, in no class
+    stale: list[str]  # classified, nothing on disk
+
+
+def walk_error(exc: OSError) -> None:
+    # An unreadable directory must not look like an empty one; that would
+    # silently drop repositories out of the drift report.
+    print(f"warning: cannot read {exc.filename}: {exc}", file=sys.stderr)
+
+
+def walk_repositories(base_dir: Path) -> list[str]:
+    """Every Repository under Base Dir, as identities relative to it.
+
+    Descending stops at a Repository, so Nested Repositories — submodules, git
+    worktrees, vendored clones — are excluded by one rule without telling them
+    apart: their content duplicates something already reachable at the top
+    level. Base Dir itself is never a Repository; an identity has at least one
+    segment.
+
+    Symlinks are not followed: the same checkout under two identities would be
+    reported twice, and a link back up the tree would loop.
+    """
+    found: list[str] = []
+    for root, dirnames, _ in os.walk(base_dir, onerror=walk_error):
+        path = Path(root)
+        if path == base_dir:
+            dirnames.sort()
+            continue
+        if (path / ".git").exists():  # a worktree's .git is a file
+            found.append(path.relative_to(base_dir).as_posix())
+            dirnames[:] = []  # stop descending
+            continue
+        dirnames.sort()  # scan asks about these one at a time; keep it stable
+    return sorted(found)
+
+
+def find_drift(registry: Registry, on_disk: list[str]) -> Drift:
+    classified = set(registry.tracked) | set(registry.untracked) | set(registry.ignored)
+    present = set(on_disk)
+    return Drift(
+        unclassified=[d for d in on_disk if d not in classified],
+        stale=[d for d in list(registry.tracked) + list(registry.untracked)
+               + list(registry.ignored) if d not in present],
+    )
+
+
+@dataclass
 class Match:
     name: str  # the Repository identity, relative to base_dir
     path: Path  # absolute, and verified to exist

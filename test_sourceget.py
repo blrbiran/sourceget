@@ -634,3 +634,98 @@ def test_json_still_exits_1_when_nothing_matched(tmp_path, capsys):
     code, out, _ = find(capsys, config, "nonsense", "--json")
     assert code == 1
     assert json.loads("\n".join(out))["count"] == 0
+
+
+# --------------------------------------------------------------------------
+# walking the tree, and the drift it exposes
+# --------------------------------------------------------------------------
+
+
+def make_repo(base: Path, identity: str) -> Path:
+    path = base / identity
+    (path / ".git").mkdir(parents=True)
+    return path
+
+
+def test_a_directory_with_a_git_is_a_repository(tmp_path):
+    make_repo(tmp_path, "ccloop")
+    (tmp_path / "notes").mkdir()  # a plain directory is not one
+    assert sourceget.walk_repositories(tmp_path) == ["ccloop"]
+
+
+def test_a_repository_is_identified_by_its_path_below_base_dir(tmp_path):
+    make_repo(tmp_path, "loop/ccloop")
+    assert sourceget.walk_repositories(tmp_path) == ["loop/ccloop"]
+
+
+def test_walking_stops_at_a_repository(tmp_path):
+    """Submodules, git worktrees and vendored clones are all excluded by this
+    one rule, without telling them apart: their content duplicates something
+    already reachable at the top level."""
+    make_repo(tmp_path, "ccloop")
+    make_repo(tmp_path, "ccloop/vendor/inner")
+    assert sourceget.walk_repositories(tmp_path) == ["ccloop"]
+
+
+def test_a_git_file_counts_too(tmp_path):
+    """A git worktree has a .git file, not a directory."""
+    (tmp_path / "wt").mkdir()
+    (tmp_path / "wt" / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
+    assert sourceget.walk_repositories(tmp_path) == ["wt"]
+
+
+def test_the_result_is_ordered(tmp_path):
+    """scan asks about these one at a time; a stable order means an
+    interrupted run asks the same questions in the same sequence."""
+    for identity in ["z", "a/inner", "m"]:
+        make_repo(tmp_path, identity)
+    assert sourceget.walk_repositories(tmp_path) == ["a/inner", "m", "z"]
+
+
+def test_a_symlinked_repository_is_not_a_second_copy(tmp_path):
+    """Following links would report the same checkout twice, under two
+    identities, and could loop."""
+    make_repo(tmp_path, "ccloop")
+    (tmp_path / "alias").symlink_to(tmp_path / "ccloop")
+    assert sourceget.walk_repositories(tmp_path) == ["ccloop"]
+
+
+def test_a_directory_that_cannot_be_read_is_reported(tmp_path, capsys):
+    """An unreadable directory must not look like an empty one: that would
+    silently drop repositories out of the drift report."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o000)
+    try:
+        sourceget.walk_repositories(tmp_path)
+        assert "locked" in capsys.readouterr().err
+    finally:
+        locked.chmod(0o755)
+
+
+def test_a_registry_that_matches_the_disk_has_no_drift(tmp_path):
+    registry = make_registry(tmp_path, tracked={"a": ""}, untracked={"b": ""},
+                             ignored=["c"])
+    assert sourceget.find_drift(registry, ["a", "b", "c"]) == sourceget.Drift([], [])
+
+
+def test_a_repository_in_no_class_is_unclassified(tmp_path):
+    """Drift in the disk-has-it direction. find cannot answer for it, so it
+    has to be surfaced by every command that walks the tree."""
+    registry = make_registry(tmp_path, tracked={"a": ""}, untracked={}, ignored=[])
+    assert sourceget.find_drift(registry, ["a", "new"]).unclassified == ["new"]
+
+
+def test_an_ignored_repository_is_classified(tmp_path):
+    """Ignored means "never findable", not "not yet decided". Asking about it
+    again on every run would make the class useless."""
+    registry = make_registry(tmp_path, tracked={}, untracked={}, ignored=["scratch"])
+    assert sourceget.find_drift(registry, ["scratch"]).unclassified == []
+
+
+def test_an_entry_with_nothing_on_disk_is_stale(tmp_path):
+    """Drift in the registry-has-it direction: normal for a tracked entry not
+    yet cloned, a dead entry for an untracked or ignored one."""
+    registry = make_registry(tmp_path, tracked={"cloned": "", "not-yet": ""},
+                             untracked={"gone": ""}, ignored=[])
+    assert sourceget.find_drift(registry, ["cloned"]).stale == ["not-yet", "gone"]
