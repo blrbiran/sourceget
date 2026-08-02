@@ -11,8 +11,9 @@
 3. 105 tests: `python3 -m pytest test_sourceget.py -q`. Keep them green.
 4. **Never write to `~/.sourceget/repos.json`.** Point tests at a copy with
    `-c`. It is the only copy of a list with no version history.
-5. **Do not classify the 8 unclassified repositories** under Base Dir — they
-   are the owner's fixtures for exercising `scan` interactively.
+5. The 8 formerly-unclassified fixtures are spent: the owner classified them
+   with interactive `scan` on 2026-08-02. `scan --json` now reports 0 and
+   exits 0. Do not reclassify anything, and do not restore the old state.
 6. This repository's origin is public, and commits reach it immediately (see
    [Open items](#open-items)). Never put a private repository name, path or
    remote into a tracked file.
@@ -29,9 +30,9 @@
 | Tests | `test_sourceget.py`, 105 passing. They build registries in `tmp_path` and never read the real one. |
 | Docs | `README.md` (commands, exit codes, registry format, an agent section), `CONTEXT.md` (glossary), `docs/adr/` (the two decisions). |
 | Install | `install.sh`, idempotent; refuses to replace a symlink or file it did not create, and never touches an existing Registry. |
-| Registry | `~/.sourceget/repos.json`: 39 Tracked, 1 Untracked, 0 Ignored. Untouched throughout the implementation — verified by mtime. |
+| Registry | `~/.sourceget/repos.json`: 40 Tracked, 7 Untracked, 1 Ignored. Untouched throughout the implementation; written once since, by the owner's own interactive `scan` (2026-08-02 22:51). The pre-scan copy survives as `repos.json.bak`. |
 | Old config | The in-repo `repos.json` is gone from the working tree and the index, and is git-ignored. Its 39 entries were verified identical in the migrated Registry first. Pushed history keeps its copy, deliberately not rewritten. |
-| Tree | 48 repositories on disk = 40 classified + 8 unclassified, 0 stale. Walk costs ~26 ms. |
+| Tree | 48 repositories on disk, all classified, 0 stale. Walk costs ~26 ms. |
 
 Per-change rationale lives in the commit messages; do not re-derive it here.
 `git log --oneline -- sourceget.py` finds them, newest last:
@@ -70,9 +71,9 @@ them by accident. Reasoning is in the named place, not repeated here.
 
 ## Landmines
 
-- **The 8 unclassified repositories are fixtures.** Classifying them by hand
-  destroys the owner's only realistic test of `scan`'s interactive path.
-  `scan --json` must keep reporting exactly 8 and exiting 1.
+- **The interactive-scan fixtures are spent.** The owner classified all 8 on
+  2026-08-02; `scan --json` now reports 0 and exits 0. Do not reclassify
+  anything, and do not restore the old state from `repos.json.bak`.
 - **The real Registry is private and has no history.** Never point a test,
   a script or an interactive `scan` at it. Copy it and use `-c`.
 - **The public origin.** Verify before committing:
@@ -91,9 +92,10 @@ them by accident. Reasoning is in the named place, not repeated here.
    is outside the repository. Nothing private was exposed — every commit was
    checked before it was made, and the whole history was re-checked — but
    treat any commit here as immediately public.
-2. **The interactive `scan` test is still the owner's to run.** The path is
-   verified against a synthetic tree and against the real tree with a Registry
-   copy (all 8 skipped), but nobody has yet classified the fixtures for real.
+2. **Resolved: the owner ran the interactive `scan` for real** on 2026-08-02
+   and classified all 8 fixtures (1 Tracked, 6 Untracked, 1 Ignored). The
+   write went through `write_registry` — `.bak` plus atomic replace — as
+   designed, which closes the last untested path.
 3. **Pre-existing lint.** `die()` is annotated `-> "typing.NoReturn"` with a
    `# noqa: F821` and no `typing` import. Harmless under
    `from __future__ import annotations`; left alone as it predates this work.
