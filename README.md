@@ -1,0 +1,329 @@
+# sourceget
+
+Keeps a tree of git checkouts in sync, and answers **"where does project X
+live?"** — for you at a shell prompt, and for an AI agent that needs an
+absolute path it can trust.
+
+One file, no dependencies, Python 3.9 or newer.
+
+```console
+$ sourceget find ripgrep
+/Users/you/code/tools/ripgrep
+
+$ sourceget sync
+=== Syncing 39 repos into /Users/you/code (jobs=8) ===
+drift: 2 unclassified - run 'sourceget scan' to review
+
+[ 1/39] = ripgrep       up-to-date
+[ 2/39] ^ ast-grep      updated   4f2a91c0e..8b7d3e1a2
+...
+```
+
+The idea is small: one file lists every repository you care about, and every
+answer comes from that list. What is not in the list cannot be found, and
+nothing gets added to it without you saying so.
+
+---
+
+## Contents
+
+- [Install](#install)
+- [The three classes](#the-three-classes)
+- [Commands](#commands)
+- [Exit codes](#exit-codes)
+- [The Registry](#the-registry)
+- [For AI agents](#for-ai-agents)
+- [Why lookup answers from the Registry](#why-lookup-answers-from-the-registry)
+- [Development](#development)
+
+---
+
+## Install
+
+```bash
+git clone https://github.com/blrbiran/sourceget.git
+cd sourceget
+./install.sh ~/code        # ~/code is where your checkouts live
+```
+
+`install.sh` does three things, and refuses rather than overwrite anything it
+did not put there itself:
+
+1. makes `sourceget.py` executable;
+2. symlinks it to `~/.local/bin/sourceget`;
+3. writes an empty Registry at `~/.sourceget/repos.json`, **only if there is
+   none** — an existing one is never touched.
+
+Then classify what you have:
+
+```bash
+sourceget scan
+```
+
+It is safe to run `install.sh` again; it changes nothing already in place.
+`$SOURCEGET_BIN_DIR` and `$SOURCEGET_CONFIG` override where the symlink and
+the Registry go.
+
+To install by hand, skip the script: any `sourceget.py` on your `PATH` and any
+Registry at `~/.sourceget/repos.json` works the same way.
+
+---
+
+## The three classes
+
+Every repository sourceget knows about is in exactly one class. The two
+questions that matter are *do we sync it* and *can it be found*:
+
+| Class | Synced | Findable | What it is |
+|---|---|---|---|
+| **Tracked** | yes | yes | Someone else's project you follow. `sync` pulls over it, so it is a **disposable reference copy** — work left there is lost. |
+| **Untracked** | no | yes | A project whose git you drive yourself. The path still has to be discoverable; the working tree stays yours. |
+| **Ignored** | no | no | Scratch and temporary checkouts that must not show up in any result. |
+
+Two more terms you will meet in the output:
+
+- **Unclassified** — a repository on disk that is in no class. `find` cannot
+  answer for it. Every command that walks the tree says how many there are;
+  only `scan` resolves them.
+- **Stale** — a classified entry with nothing on disk. Perfectly normal for a
+  Tracked entry you have not cloned yet. Reported, never removed for you.
+
+A repository is identified by its path **relative to `base_dir`** — `ripgrep`,
+or `tools/ripgrep`. Walking stops at each repository, so submodules, git
+worktrees and vendored clones inside one are never listed separately.
+
+The full glossary is [`CONTEXT.md`](CONTEXT.md).
+
+---
+
+## Commands
+
+Commands are always explicit. There is no default one, which is what lets a
+directory named `find` still be synced with `sourceget sync find`.
+
+### `sourceget sync [PATTERN ...]`
+
+Clones or updates every **Tracked** repository, in parallel. For each: `git
+pull`, then `git fetch --prune`, then `git submodule update` when there are
+submodules. Missing ones are cloned.
+
+Patterns match case-insensitively, as substring or glob, against the directory
+relative to `base_dir` — `sync ecc` selects a directory named `ECC`. With no
+pattern, everything Tracked is synced.
+
+| | |
+|---|---|
+| `-n`, `--dry-run` | report what would happen, touch nothing |
+| `-j N`, `--jobs N` | repositories in parallel (default 8) |
+| `-t N`, `--timeout N` | per git command, in seconds (default 600) |
+| `--prefer ssh\|http` | rewrite remote URLs to this protocol when cloning |
+| `--no-write-back` | do not save discovered remote URLs to the Registry |
+| `-c PATH`, `--config PATH` | use this Registry |
+
+An entry whose URL is blank is filled in from the checkout's own `origin` and
+saved back. A checkout whose `origin` disagrees with the Registry produces a
+warning, not a failure.
+
+### `sourceget find <query>`
+
+Prints absolute paths, one per line, best match first. The query matches
+case-insensitively, as substring or glob. `find '*'` lists everything
+findable.
+
+Hits are ranked: exact directory name, then a prefix of one, then a substring
+of one, then a match elsewhere in the path, then a glob. Ties are alphabetical.
+
+Every hit is checked on disk before it is printed, so a Registry that has gone
+stale can only ever cost you an answer — never hand back a path to something
+that is not there.
+
+`--json` prints one object instead; see [For AI agents](#for-ai-agents).
+
+### `sourceget scan`
+
+Asks about every repository under `base_dir` that the Registry does not know,
+one at a time:
+
+```
+tools/ripgrep  [t]racked / [u]ntracked / [i]gnored / [s]kip?
+```
+
+`skip` means *ask again next time*; the other three are permanent. Answers are
+the letter or the whole word — nothing else, so `i don't know` is not read as
+a decision.
+
+**Nothing is written until every question has been answered.** Ctrl-C, or a
+closed stdin, leaves the Registry exactly as it was: a half-classified one
+would give you no way to tell which answers had been recorded.
+
+The checkout sourceget itself lives in is classified Untracked without asking,
+with a notice. The answer is always the same, and asking again on every
+machine is noise.
+
+`--json` reports instead of asking, and never touches stdin.
+
+### `sourceget help [COMMAND]`
+
+The same as `--help`. Each command's help states its exit codes and which of
+stdout and stderr carries what.
+
+---
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | success — synced, found, or nothing left unclassified |
+| `1` | `find`: no hit. `scan`: something is still unclassified. `sync`: at least one repository failed. |
+| `2` | unusable input: a missing or malformed Registry, an empty query, a pattern matching nothing, or a command line that cannot be parsed |
+| `130` | interrupted; `scan` wrote nothing |
+
+`2` never means "no result". That distinction is what lets a script tell *the
+answer is no* from *I could not read your Registry*.
+
+---
+
+## The Registry
+
+The Registry is the list of every repository sourceget knows, and the only
+source it answers from. It is looked up in this order:
+
+1. `--config PATH`
+2. `$SOURCEGET_CONFIG`
+3. `~/.sourceget/repos.json`
+
+There is deliberately **no** fallback to a `repos.json` next to the script:
+two Registries silently coexisting would mean answering from the wrong one.
+
+```json
+{
+  "base_dir": "~/code",
+
+  "tracked_repos": {
+    "ast-grep":              "git@github.com:ast-grep/ast-grep.git",
+    "loop/ralph-orchestrator": "git@github.com:mikeyobrien/ralph-orchestrator.git",
+    "superpowers":           "https://github.com/obra/superpowers.git"
+  },
+
+  "untracked_repos": {
+    "my-side-project":       "git@github.com:me/my-side-project.git"
+  },
+
+  "ignored_repos": [
+    "temp",
+    "scratch/spike-2026-07"
+  ]
+}
+```
+
+- Keys are paths relative to `base_dir`. Absolute paths and `..` are refused.
+- Untracked entries keep a URL too, so `find --json` can report a remote
+  without running git for every hit. It is `""` when the checkout has no
+  `origin`.
+- Ignored is a bare list: a URL for something never synced and never findable
+  is noise.
+- A directory appearing in two classes, or twice in one, is refused outright
+  rather than resolved silently.
+
+[`repos.example.json`](repos.example.json) is the same thing as a file you can
+copy.
+
+**It lives outside this repository on purpose.** The Registry names your
+private projects, and this repository is public — see
+[ADR-0002](docs/adr/0002-registry-lives-outside-the-repository.md). One
+consequence: it has no version history, so `scan` keeps a single
+`repos.json.bak`, re-parses everything it generates before letting it touch
+the disk, and swaps the file in atomically.
+
+---
+
+## For AI agents
+
+Both machine-readable modes are non-interactive and never touch stdin.
+
+**`sourceget find <query> --json`** — exit `0` on a hit, `1` on none:
+
+```json
+{
+  "query": "ripgrep",
+  "count": 1,
+  "matches": [
+    {
+      "name": "tools/ripgrep",
+      "path": "/Users/you/code/tools/ripgrep",
+      "synced": true,
+      "remote": "git@github.com:BurntSushi/ripgrep.git"
+    }
+  ]
+}
+```
+
+`synced: true` means `sync` pulls over that checkout: treat it as a disposable
+reference copy and keep no work there. It reports the consequence rather than
+the class name, because the consequence is what matters at the point of use.
+
+**`sourceget scan --json`** — exit `1` while anything is unclassified, `0`
+when clean:
+
+```json
+{
+  "base_dir": "/Users/you/code",
+  "unclassified": ["tools/new-thing"],
+  "stale": [{"name": "old-thing", "class": "untracked"}]
+}
+```
+
+A `stale` entry in class `tracked` is just one not cloned yet; in `untracked`
+or `ignored` it is a dead entry.
+
+Rules of thumb:
+
+- `find` prints **only** paths on stdout. The "N matches" note goes to stderr,
+  and is silenced entirely under `--json`.
+- Do not run plain `scan` from an agent — it asks questions. Use `--json`.
+- `sourceget find X || handle-not-found` is safe: exit `1` is a real answer,
+  exit `2` is a broken setup.
+
+---
+
+## Why lookup answers from the Registry
+
+A live walk of `base_dir` would be fast and could never go stale, so answering
+from a stored list looks like the worse trade. It is about which way the
+default points.
+
+A live walk makes lookup a **denylist**: whatever appears under `base_dir` is
+exposed to whoever asks, and your only recourse is to name it Ignored after
+the fact. The Registry makes it an **allowlist**: an agent is shown the set of
+projects you have vetted, and a checkout nobody has classified yet is not in
+it.
+
+The cost is that the Registry can go stale, and a stale one produces a
+confident "not found". Two mitigations are part of the deal and are tested:
+every command that walks the tree reports what is unclassified, and `find`
+verifies each candidate on disk before returning it.
+
+The full reasoning is
+[ADR-0001](docs/adr/0001-registry-is-the-only-source-for-lookup.md).
+
+---
+
+## Development
+
+```bash
+python3 -m pytest test_sourceget.py -q
+```
+
+105 tests, no dependencies beyond pytest. They build their own registries in
+temporary directories and never read the real one.
+
+- [`CONTEXT.md`](CONTEXT.md) — the vocabulary. Terms only, no implementation.
+- [`docs/adr/`](docs/adr/) — the two structural decisions and why.
+- Python 3.9 is the floor (`Path.is_relative_to`); `from __future__ import
+  annotations` is what keeps the `str | None` hints working there.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -7,3 +7,6 @@
 *.pyc
 *.pyo
 __pycache__/
+
+# The Registry is private and lives at ~/.sourceget/repos.json (docs/adr/0002).
+repos.json
