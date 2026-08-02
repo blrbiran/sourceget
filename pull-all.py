@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""Sync a list of git repositories declared in repos.json.
+
+Design notes live in prompt/tools/repo-sync-all.md. A few hard constraints
+are repeated inline where they matter, because breaking them silently
+regresses the script to a known-bad state.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_CONFIG = Path(__file__).resolve().parent / "repos.json"
+DEFAULT_JOBS = 8
+DEFAULT_TIMEOUT = 600  # hermes-agent alone needs 171s per fetch negotiation
+SLOW_SECONDS = 10
+TIMEOUT_RC = 124  # GNU timeout convention; never becomes the script exit code
+
+CLONED = "cloned"
+UPDATED = "updated"
+UP_TO_DATE = "up-to-date"
+PLANNED = "planned"
+SKIPPED = "skipped"
+FAILED = "failed"
+
+SYMBOL = {
+    CLONED: "+",
+    UPDATED: "^",
+    UP_TO_DATE: "=",
+    PLANNED: "?",
+    SKIPPED: "~",
+    FAILED: "x",
+}
+
+# Reported in this order; up-to-date is counted but not itemised.
+BUCKETS = [CLONED, UPDATED, FAILED, SKIPPED, PLANNED, UP_TO_DATE]
+
+
+# --------------------------------------------------------------------------
+# data types
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Repo:
+    index: int  # position in repos.json, used to sort the final report
+    dir: str
+    remote: str
+
+
+@dataclass
+class Result:
+    index: int
+    dir: str
+    status: str
+    detail: str = ""  # short note shown next to the status word
+    step: str = ""  # which git step failed, e.g. "git pull"
+    output: str = ""
+    seconds: float = 0.0
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def tag(self) -> str:
+        """Compact form of `step` for the one-line failure list."""
+        words = self.step.replace("git ", "", 1).split()
+        return words[0] if words else "?"
+
+
+@dataclass
+class Options:
+    base_dir: Path
+    prefer: str | None
+    timeout: int
+    dry_run: bool
+
+
+# --------------------------------------------------------------------------
+# remote URL handling
+# --------------------------------------------------------------------------
+
+_SSH_RE = re.compile(r"^ssh://(?:([^@/]+)@)?([^/]+)/(.*)$")
+_HTTP_RE = re.compile(r"^https?://(?:([^@/]+)@)?([^/]+)/(.*)$")
+# scp-like MUST stay last: its pattern also matches "https://host/path"
+# (host -> "https", path -> "//host/path").
+_SCP_RE = re.compile(r"^(?:([^@]+)@)?([^:/]+):(.+)$")
+
+
+def split_remote(url: str) -> tuple[str | None, str | None, str | None]:
+    """Split a remote URL into (user, host, path).
+
+    Returns three Nones for anything unrecognised (a local filesystem path,
+    for instance); callers treat that as "not convertible, use as-is".
+    """
+    if not url:
+        return None, None, None
+    for pattern in (_SSH_RE, _HTTP_RE, _SCP_RE):
+        m = pattern.match(url)
+        if m:
+            user, host, path = m.group(1), m.group(2), m.group(3)
+            return user, host, path.lstrip("/")
+    return None, None, None
+
+
+def has_explicit_port(host: str) -> bool:
+    return bool(re.search(r":\d+$", host))
+
+
+def resolve_url(url: str, prefer: str | None) -> str:
+    """Convert a remote URL to the preferred protocol.
+
+    prefer=None means "use whatever the config says", which is the default.
+    """
+    if not prefer:
+        return url
+    user, host, path = split_remote(url)
+    if not host or not path:
+        return url
+    # scp-like syntax has no place to express a port, so converting would
+    # silently drop it. Leave such URLs alone.
+    if has_explicit_port(host):
+        return url
+    if prefer == "ssh":
+        # Keep a non-default user: org-14957082@github.com is a GitHub
+        # deploy-key identity, rewriting it to git@ breaks the connection.
+        return f"{user or 'git'}@{host}:{path}"
+    return f"https://{host}/{path}"
+
+
+def normalize_remote(url: str) -> str:
+    """Normalise to lowercase host/path, for identity comparison only."""
+    _, host, path = split_remote(url)
+    if not host or path is None:
+        return url.strip().lower()
+    path = path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    return f"{host.lower()}/{path.lower()}"
+
+
+# --------------------------------------------------------------------------
+# configuration
+# --------------------------------------------------------------------------
+
+
+def die(msg: str) -> "typing.NoReturn":  # noqa: F821
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def no_dup_keys(pairs: list[tuple[str, object]]) -> dict:
+    """object_pairs_hook that rejects duplicate keys.
+
+    json's default is to silently keep the last one, which would make a
+    typo'd duplicate directory name drop a repo out of the sync with no
+    trace at all.
+    """
+    seen = set()
+    for key, _ in pairs:
+        if key in seen:
+            raise ValueError(f"duplicate key {key!r}")
+        seen.add(key)
+    return dict(pairs)
+
+
+def load_config(path: Path) -> tuple[Path, list[Repo]]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        die(f"cannot read {path}: {exc}")
+    try:
+        cfg = json.loads(raw, object_pairs_hook=no_dup_keys)
+    except ValueError as exc:
+        die(f"invalid JSON in {path}: {exc}")
+
+    if not isinstance(cfg, dict):
+        die(f"{path}: top level must be an object")
+    base_raw = cfg.get("base_dir")
+    if not isinstance(base_raw, str) or not base_raw.strip():
+        die(f"{path}: 'base_dir' must be a non-empty string")
+    repos_raw = cfg.get("repos")
+    if not isinstance(repos_raw, dict):
+        die(f"{path}: 'repos' must be an object of directory -> remote URL")
+    if not repos_raw:
+        die(f"{path}: 'repos' is empty")
+
+    base_dir = Path(os.path.expanduser(base_raw)).resolve()
+
+    repos: list[Repo] = []
+    for i, (key, value) in enumerate(repos_raw.items()):
+        if not key.strip():
+            die(f"{path}: empty directory key at position {i + 1}")
+        p = Path(key)
+        if p.is_absolute() or ".." in p.parts:
+            die(f"{path}: {key!r} must be a relative path inside base_dir")
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            die(f"{path}: remote URL for {key!r} must be a string or empty")
+        repos.append(Repo(index=i, dir=key, remote=value.strip()))
+    return base_dir, repos
+
+
+def select(repos: list[Repo], patterns: list[str]) -> list[Repo]:
+    if not patterns:
+        return repos
+    picked = []
+    for repo in repos:
+        for pat in patterns:
+            if pat in repo.dir or fnmatch.fnmatch(repo.dir, pat):
+                picked.append(repo)
+                break
+    return picked
+
+
+def patch_config(path: Path, discovered: dict[str, str]) -> None:
+    """Write discovered remotes back by targeted text substitution.
+
+    Deliberately NOT json.load -> mutate -> json.dump: that would reflow the
+    whole file and destroy the hand-maintained column alignment.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"warning: cannot read {path} for write-back: {exc}", file=sys.stderr)
+        return
+
+    new_text = text
+    stuck: list[str] = []
+    for key, url in discovered.items():
+        key_json = re.escape(json.dumps(key))
+        pattern = re.compile(key_json + r"(\s*:\s*)(\"[ \t]*\"|null)")
+        replacement = json.dumps(key) + r"\g<1>" + json.dumps(url).replace("\\", "\\\\")
+        patched, n = pattern.subn(replacement, new_text)
+        if n != 1:
+            stuck.append(f"{key} (matched {n} times)")
+            continue
+        new_text = patched
+
+    if stuck:
+        print(
+            "warning: could not write back: " + ", ".join(stuck),
+            file=sys.stderr,
+        )
+
+    if new_text == text:
+        return
+
+    # Second guard: the patched text must parse, and every target key must
+    # hold exactly the expected URL. Rather no write than a broken config.
+    try:
+        parsed = json.loads(new_text, object_pairs_hook=no_dup_keys)
+        repos = parsed["repos"]
+        for key, url in discovered.items():
+            if key in stuck:
+                continue
+            if repos.get(key) != url:
+                raise ValueError(f"{key!r} did not round-trip")
+    except (ValueError, KeyError, TypeError) as exc:
+        print(
+            f"warning: write-back aborted, {path} left untouched: {exc}",
+            file=sys.stderr,
+        )
+        return
+
+    try:
+        path.write_text(new_text, encoding="utf-8")
+    except OSError as exc:
+        print(f"warning: cannot write {path}: {exc}", file=sys.stderr)
+        return
+    written = len(discovered) - len(stuck)
+    if written > 0:
+        print(f"  wrote {written} remote URL(s) back to {path.name}")
+
+
+# --------------------------------------------------------------------------
+# git plumbing
+# --------------------------------------------------------------------------
+
+
+def git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    # git's own credential prompt...
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    # ...does not cover ssh, which asks for passphrases and host keys on its
+    # own path. BatchMode=yes turns any interaction into an immediate failure.
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=20")
+    return env
+
+
+def run_git(args: list[str], cwd: Path | None, timeout: int) -> tuple[int, str]:
+    """Run one git command and return (returncode, combined output).
+
+    Popen + killpg rather than subprocess.run(timeout=): git spawns ssh /
+    git-remote-https grandchildren that inherit our stdout pipe. Killing only
+    git leaves the pipe open and the timeout cleanup blocks forever on EOF.
+    """
+    cmd = ["git"] + args
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            stdin=subprocess.DEVNULL,  # never let a child ask us a question
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=git_env(),
+            start_new_session=True,  # own process group, so killpg works
+            text=True,
+            errors="replace",
+        )
+    except OSError as exc:
+        return 1, f"failed to run {' '.join(cmd)}: {exc}"
+
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, out or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
+        return TIMEOUT_RC, f"timed out after {timeout}s: {' '.join(cmd)}"
+
+
+def head_commit(path: Path, timeout: int) -> str:
+    rc, out = run_git(["-C", str(path), "rev-parse", "HEAD"], None, timeout)
+    return out.strip() if rc == 0 else ""
+
+
+def check_origin(path: Path, configured: str, timeout: int) -> str | None:
+    """Warn (not fail) when the on-disk origin differs from the config."""
+    if not configured:
+        return None
+    rc, out = run_git(["-C", str(path), "remote", "get-url", "origin"], None, timeout)
+    if rc != 0:
+        return None
+    actual = out.strip()
+    if not actual:
+        return None
+    if normalize_remote(actual) != normalize_remote(configured):
+        return f"origin is {actual}, config says {configured}"
+    return None
+
+
+def read_origin(path: Path, timeout: int) -> str:
+    if not (path / ".git").exists():
+        return ""
+    rc, out = run_git(["-C", str(path), "remote", "get-url", "origin"], None, timeout)
+    return out.strip() if rc == 0 else ""
+
+
+def fill_blank_remotes(
+    repos: list[Repo],
+    config_path: Path,
+    opts: Options,
+    write_back: bool,
+) -> None:
+    """Resolve empty config values from each repo's on-disk origin.
+
+    Serial on purpose: every call is a fast local git command, and the
+    config file must be fully written before the thread pool starts.
+    """
+    blanks = [r for r in repos if not r.remote]
+    if not blanks:
+        return
+    discovered: dict[str, str] = {}
+    for repo in blanks:
+        url = read_origin(opts.base_dir / repo.dir, opts.timeout)
+        if url:
+            repo.remote = url
+            discovered[repo.dir] = url
+            print(f"  discovered  {repo.dir}  ->  {url}")
+    if discovered and write_back and not opts.dry_run:
+        patch_config(config_path, discovered)
+
+
+# --------------------------------------------------------------------------
+# syncing one repo
+# --------------------------------------------------------------------------
+
+
+def sync_repo(repo: Repo, opts: Options) -> Result:
+    path = opts.base_dir / repo.dir
+    res = Result(index=repo.index, dir=repo.dir, status=UP_TO_DATE)
+
+    if not path.exists():
+        if not repo.remote:
+            res.status = FAILED
+            res.step = "resolve remote"
+            res.output = "config value is empty and no local clone to read it from"
+            return res
+        url = resolve_url(repo.remote, opts.prefer)
+        if opts.dry_run:
+            res.status = PLANNED
+            res.detail = f"would clone {url}"
+            return res
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rc, out = run_git(["clone", url, str(path)], None, opts.timeout)
+        if rc != 0:
+            res.status = FAILED
+            res.step = "git clone"
+            res.output = out
+            return res
+        res.status = CLONED
+        res.detail = url
+        sub_rc, sub_out = update_submodules(path, opts)
+        if sub_rc != 0:
+            res.status = FAILED
+            res.step = "git submodule update"
+            res.output = sub_out
+            res.detail = ""  # the clone URL would read as a failure reason
+        return res
+
+    if not path.is_dir():
+        res.status = SKIPPED
+        res.detail = "not a directory"
+        return res
+
+    if not (path / ".git").exists():
+        # Usually a plain directory the user put there, not an error.
+        res.status = SKIPPED
+        res.detail = "not a git repository"
+        return res
+
+    if opts.dry_run:
+        res.status = PLANNED
+        res.detail = "would pull and fetch --prune"
+        warn = check_origin(path, repo.remote, opts.timeout)
+        if warn:
+            res.warnings.append(warn)
+        return res
+
+    warn = check_origin(path, repo.remote, opts.timeout)
+    if warn:
+        res.warnings.append(warn)
+
+    before = head_commit(path, opts.timeout)
+
+    # Order inherited from pull-all.sh: pull first, then fetch --prune.
+    rc, out = run_git(["-C", str(path), "pull"], None, opts.timeout)
+    if rc != 0:
+        res.status = FAILED
+        res.step = "git pull"
+        res.output = out
+        return res
+
+    rc, out = run_git(["-C", str(path), "fetch", "--prune"], None, opts.timeout)
+    if rc != 0:
+        res.status = FAILED
+        res.step = "git fetch --prune"
+        res.output = out
+        return res
+
+    sub_rc, sub_out = update_submodules(path, opts)
+    if sub_rc != 0:
+        res.status = FAILED
+        res.step = "git submodule update"
+        res.output = sub_out
+        return res
+
+    after = head_commit(path, opts.timeout)
+    # Compare commit ids rather than grepping for "Already up to date." —
+    # that sentence is localised, commit ids are not.
+    if before and after and before != after:
+        res.status = UPDATED
+        res.detail = f"{before[:9]}..{after[:9]}"
+    else:
+        res.status = UP_TO_DATE
+    return res
+
+
+def update_submodules(path: Path, opts: Options) -> tuple[int, str]:
+    if not (path / ".gitmodules").exists():
+        return 0, ""
+    return run_git(
+        ["-C", str(path), "submodule", "update", "--init", "--recursive"],
+        None,
+        opts.timeout,
+    )
+
+
+def timed_sync(repo: Repo, opts: Options) -> Result:
+    """Thin wrapper whose only job is timing the whole sync."""
+    start = time.monotonic()
+    try:
+        res = sync_repo(repo, opts)
+    except Exception as exc:  # never let one repo take the pool down
+        res = Result(index=repo.index, dir=repo.dir, status=FAILED, detail=str(exc))
+    res.seconds = time.monotonic() - start
+    return res
+
+
+# --------------------------------------------------------------------------
+# reporting
+# --------------------------------------------------------------------------
+
+
+def excerpt(text: str) -> list[str]:
+    """Pick the lines worth showing from a git failure.
+
+    Short output is shown whole (the file list is useful then); long output
+    is filtered down to git's conclusion lines, because tailing the last N
+    lines cuts off exactly the `error:` header that explains the failure.
+    """
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    if len(lines) <= 8:
+        return lines
+    keep = [
+        ln
+        for ln in lines
+        if ln.lstrip().startswith(("error:", "fatal:", "warning:"))
+    ]
+    return keep[:8] if keep else lines[-6:]
+
+
+def explain(output: str, path: Path) -> list[str]:
+    """Suggest a next step. All four cases were actually hit in practice."""
+    low = output.lower()
+    hints = []
+    if "index.lock" in low and "file exists" in low:
+        hints.append(
+            f"a git run was interrupted earlier; make sure no git process is "
+            f"running, then remove {path}/.git/index.lock"
+        )
+    if "local changes to the following files would be overwritten" in low:
+        hints.append("commit, stash or discard the local changes, then re-run")
+    if "untracked working tree files would be overwritten" in low:
+        hints.append("move or delete the listed untracked files, then re-run")
+    if low.strip().startswith("timed out after"):
+        hints.append(
+            "raise --timeout; a remote with a huge number of refs can need "
+            "several minutes for one fetch"
+        )
+    return hints
+
+
+RULE = "=" * 60
+
+
+def name_width(results: list[Result]) -> int:
+    """Column width for the repo name, so every line stays aligned."""
+    return max((len(r.dir) for r in results), default=0)
+
+
+def progress_line(n: int, total: int, res: Result, width: int) -> str:
+    idx = f"[{n:>{len(str(total))}}/{total}]"
+    cells = [f"{idx} {SYMBOL[res.status]} {res.dir:<{width}}", res.status]
+    if res.detail:
+        cells.append(res.detail)
+    if res.seconds >= SLOW_SECONDS:
+        cells.append(f"({res.seconds:.0f}s)")
+    return "  ".join(cells)
+
+
+def report(results: list[Result], base_dir: Path, elapsed: float) -> int:
+    # Real-time output was by completion order; the summary sorts back to
+    # config order so it stays easy to look things up.
+    results = sorted(results, key=lambda r: r.index)
+    buckets: dict[str, list[Result]] = {name: [] for name in BUCKETS}
+    for res in results:
+        buckets[res.status].append(res)
+    width = name_width(results)
+
+    print()
+    print(RULE)
+    print("Summary")
+    print(RULE)
+    print(f"  {'Total:':<12}{len(results)}")
+    for name in [CLONED, UPDATED, UP_TO_DATE, PLANNED, SKIPPED, FAILED]:
+        # Planned only exists under --dry-run; hide the row otherwise.
+        if name == PLANNED and not buckets[name]:
+            continue
+        print(f"  {name.capitalize() + ':':<12}{len(buckets[name])}")
+    print(f"  {'Elapsed:':<12}{elapsed:.1f}s")
+
+    # Every non-empty bucket gets itemised except up-to-date, which is the
+    # boring majority and would bury everything else.
+    for name in [CLONED, UPDATED, PLANNED, SKIPPED]:
+        if not buckets[name]:
+            continue
+        print()
+        print(f"{name.capitalize()}:")
+        for res in buckets[name]:
+            suffix = f"  {res.detail}" if res.detail else ""
+            print(f"  {SYMBOL[name]} {res.dir:<{width}}{suffix}")
+
+    warned = [r for r in results if r.warnings]
+    if warned:
+        print()
+        print("Warnings:")
+        for res in warned:
+            for warning in res.warnings:
+                print(f"  ! {res.dir:<{width}}  {warning}")
+
+    slow = sorted(
+        (r for r in results if r.seconds >= SLOW_SECONDS),
+        key=lambda r: r.seconds,
+        reverse=True,
+    )
+    if slow:
+        print()
+        print(f"Slowest (>= {SLOW_SECONDS}s):")
+        for res in slow[:10]:
+            print(f"  {res.dir:<{width}}  {res.seconds:>6.1f}s")
+
+    if buckets[FAILED]:
+        print()
+        print("Failed:")
+        for res in buckets[FAILED]:
+            print(f"  {SYMBOL[FAILED]} {res.dir:<{width}}  [{res.tag}]")
+        print()
+        print("Failure details:")
+        for res in buckets[FAILED]:
+            print()
+            print(f"  {res.dir}  ({base_dir / res.dir})")
+            if res.step:
+                print(f"    step: {res.step}")
+            for line in excerpt(res.output):
+                print(f"    | {line}")
+            for hint in explain(res.output, base_dir / res.dir):
+                print(f"    -> {hint}")
+
+    return 1 if buckets[FAILED] else 0
+
+
+# --------------------------------------------------------------------------
+# entry point
+# --------------------------------------------------------------------------
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Sync every repository listed in repos.json, in parallel.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "patterns",
+        nargs="*",
+        help="only sync entries whose directory matches (substring or glob)",
+    )
+    parser.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS)
+    parser.add_argument("-t", "--timeout", type=int, default=DEFAULT_TIMEOUT,
+                        help="per git command timeout, in seconds")
+    parser.add_argument(
+        "--prefer",
+        choices=["ssh", "http"],
+        default=None,
+        help="rewrite remote URLs to this protocol when cloning "
+             "(default: use the config as written)",
+    )
+    parser.add_argument("-n", "--dry-run", action="store_true",
+                        help="report what would happen, touch nothing")
+    parser.add_argument("--no-write-back", action="store_true",
+                        help="do not persist discovered remote URLs to the config")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    if args.jobs < 1:
+        die("--jobs must be at least 1")
+    if args.timeout < 1:
+        die("--timeout must be at least 1")
+
+    config_path = args.config.expanduser()
+    base_dir, repos = load_config(config_path)
+    repos = select(repos, args.patterns)
+    if not repos:
+        die("no repository matched the given patterns")
+
+    opts = Options(
+        base_dir=base_dir,
+        prefer=args.prefer,
+        timeout=args.timeout,
+        dry_run=args.dry_run,
+    )
+
+    mode = ", dry-run" if args.dry_run else ""
+    print(f"=== Syncing {len(repos)} repos into {base_dir} "
+          f"(jobs={args.jobs}{mode}) ===")
+
+    fill_blank_remotes(repos, config_path, opts, write_back=not args.no_write_back)
+    print()
+
+    total = len(repos)
+    width = max(len(repo.dir) for repo in repos)
+    started = time.monotonic()
+    results: list[Result] = []
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = [pool.submit(timed_sync, repo, opts) for repo in repos]
+        # Completion order, NOT submission order: one slow repo would
+        # otherwise block every later line and look like a hang.
+        for n, fut in enumerate(as_completed(futures), 1):
+            res = fut.result()
+            results.append(res)
+            print(progress_line(n, total, res, width))
+
+    return report(results, base_dir, time.monotonic() - started)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        sys.exit(130)

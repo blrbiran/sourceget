@@ -1,0 +1,9 @@
+.omc/
+.omo/
+.omx/
+.ccmem/
+.codegraph/
+
+*.pyc
+*.pyo
+__pycache__/
