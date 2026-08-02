@@ -14,10 +14,14 @@
 5. The 8 formerly-unclassified fixtures are spent: the owner classified them
    with interactive `scan` on 2026-08-02. `scan --json` now reports 0 and
    exits 0. Do not reclassify anything, and do not restore the old state.
-6. This repository's origin is public, and the owner pushes promptly. Never
-   put a private repository name, path or remote into a tracked file.
-7. Nothing is blocked. `git log --oneline` shows nine implementation commits,
-   each explaining one decision in its message.
+6. This repository's origin is public. Never put a private repository name,
+   path or remote into a tracked file — check before every commit, because
+   the owner pushes promptly.
+7. **Never run `git push`.** Pushing is the owner's manual step, always.
+   Commit when asked, then stop and report the branch as ahead.
+8. Nothing is blocked. The implementation is the nine commits that touch
+   `sourceget.py` (listed below, `git log --oneline -- sourceget.py`);
+   anything after them in the log only tends this handoff.
 
 ---
 
@@ -77,6 +81,7 @@ them by accident. Reasoning is in the named place, not repeated here.
   a script or an interactive `scan` at it. Copy it and use `-c`.
 - **The public origin.** Verify before committing:
   `git grep -il <name>` over tracked files, and `git log --all -S<name>`.
+  And never `git push` — that step is the owner's, by hand.
 - **Python 3.9.** `from __future__ import annotations` is what keeps the
   `str | None` hints working; `Path.is_relative_to` is the newest API used.
 - **Interactive `rm` alias.** In this shell `rm` prompts and, with no stdin,
