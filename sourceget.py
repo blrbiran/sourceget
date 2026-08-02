@@ -367,6 +367,43 @@ def match(query: str, identity: str) -> bool:
     return rank(query, identity) is not None
 
 
+@dataclass
+class Match:
+    name: str  # the Repository identity, relative to base_dir
+    path: Path  # absolute, and verified to exist
+    synced: bool
+    remote: str
+    key: tuple[int, str]  # from rank(), used to order the hits
+
+
+def find_repos(registry: Registry, query: str) -> list[Match]:
+    """Every findable Repository matching the query, best first.
+
+    Answers from the Registry alone, never from a walk of Base Dir: that makes
+    Lookup an allowlist of what the owner has vetted rather than a denylist of
+    whatever happens to sit under Base Dir (docs/adr/0001). Tracked and
+    Untracked are both findable; Ignored never is.
+
+    Each candidate is checked on disk, because a Registry can go stale. A
+    Repository is a directory, so a leftover file of the same name does not
+    count. The Registry can then only ever cost an answer, never produce a
+    path to something that is not there.
+    """
+    found: list[Match] = []
+    for entries, synced in ((registry.tracked, True), (registry.untracked, False)):
+        for identity, remote in entries.items():
+            key = rank(query, identity)
+            if key is None:
+                continue
+            path = registry.base_dir / identity
+            if not path.is_dir():
+                continue
+            found.append(Match(name=identity, path=path, synced=synced,
+                               remote=remote, key=key))
+    found.sort(key=lambda m: m.key)
+    return found
+
+
 def select(repos: list[Repo], patterns: list[str]) -> list[Repo]:
     if not patterns:
         return repos
@@ -863,6 +900,35 @@ exit    0 everything synced
         2 unusable Registry, or a pattern that matched nothing
 """
 
+FIND_DESCRIPTION = """\
+Print where a project lives, one absolute path per line.
+
+Answers from the Registry alone, never from a walk of base_dir, so what an
+agent is shown is the set of projects their owner has vetted rather than
+whatever happens to sit under base_dir. Tracked and Untracked are both
+findable; Ignored never is.
+
+Every hit is checked on disk before it is printed, so a stale Registry can
+only ever cost an answer, never hand back a path to something absent.
+
+The query matches case-insensitively, as a substring or a glob. Hits are
+ranked: an exact directory name first, then a prefix of one, then a substring
+of one, then a match elsewhere in the path, then a glob. `find '*'` lists
+everything findable.
+
+stdout  absolute paths, one per line, and nothing else
+        with --json, one object:
+        {query, count, matches: [{name, path, synced, remote}]}
+stderr  one line when more than one repository matched; silent under --json
+exit    0 at least one hit
+        1 no hit
+        2 unusable Registry, or an empty query
+
+`synced` is true when sync pulls over that checkout: treat it as a disposable
+reference copy and keep no work there. It says what the consequence is, which
+is the part that matters at the point of use.
+"""
+
 HELP_DESCRIPTION = """\
 Print help for sourceget, or for one command. The same as --help.
 
@@ -924,6 +990,18 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
     sync.add_argument("--no-write-back", action="store_true",
                       help="do not persist discovered remote URLs to the Registry")
 
+    find = sub.add_parser(
+        "find",
+        parents=[common],
+        help="print where a project lives",
+        description=FIND_DESCRIPTION,
+        formatter_class=HelpFormatter,
+    )
+    find.add_argument("query", metavar="<query>",
+                      help="substring or glob, matched case-insensitively")
+    find.add_argument("--json", action="store_true",
+                      help="print one JSON object instead of bare paths")
+
     sub.add_parser(
         "help",
         help="print help for sourceget or for one command",
@@ -950,7 +1028,41 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.command == "help":
         return run_help(parser, commands, args.topic)
+    if args.command == "find":
+        return cmd_find(args)
     return cmd_sync(args)
+
+
+def cmd_find(args: argparse.Namespace) -> int:
+    if not args.query:
+        die("empty query: nothing to look for")
+    registry = load_registry(resolve_config_path(args.config))
+    matches = find_repos(registry, args.query)
+
+    if args.json:
+        print(json.dumps({
+            "query": args.query,
+            "count": len(matches),
+            "matches": [
+                {
+                    "name": m.name,
+                    "path": str(m.path),
+                    "synced": m.synced,
+                    "remote": m.remote,
+                }
+                for m in matches
+            ],
+        }, ensure_ascii=False, indent=2))
+        return 0 if matches else 1
+
+    for match_ in matches:
+        print(match_.path)
+    if len(matches) > 1:
+        # stdout stays paths and nothing else: everything printed there is
+        # consumed as one.
+        print(f"{len(matches)} matches for {args.query!r}, showing all",
+              file=sys.stderr)
+    return 0 if matches else 1
 
 
 def cmd_sync(args: argparse.Namespace) -> int:

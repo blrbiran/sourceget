@@ -504,3 +504,133 @@ def test_help_has_no_json(capsys):
 
 def test_the_config_option_is_available_per_command(tmp_path):
     assert parse(["sync", "-c", str(tmp_path)]).config == tmp_path
+
+
+# --------------------------------------------------------------------------
+# find
+# --------------------------------------------------------------------------
+
+
+def registry_on_disk(tmp_path, tracked=(), untracked=(), ignored=(), missing=()):
+    """A registry whose entries also exist as directories, except `missing`."""
+    base = tmp_path / "base"
+    for identity in list(tracked) + list(untracked) + list(ignored):
+        if identity not in missing:
+            (base / identity).mkdir(parents=True)
+    path = tmp_path / "repos.json"
+    path.write_text(json.dumps({
+        "base_dir": str(base),
+        "tracked_repos": {i: f"git@example.com:{i}.git" for i in tracked},
+        "untracked_repos": {i: f"git@example.com:{i}.git" for i in untracked},
+        "ignored_repos": list(ignored),
+    }), encoding="utf-8")
+    return path
+
+
+def find(capsys, config, *argv):
+    """Run find and hand back (exit code, stdout lines, stderr)."""
+    code = sourceget.main(["find", *argv, "-c", str(config)])
+    captured = capsys.readouterr()
+    return code, captured.out.splitlines(), captured.err
+
+
+def test_find_prints_absolute_paths_that_exist(tmp_path, capsys):
+    """An agent pastes this path into a command. A relative one, or one to
+    something absent, is worse than no answer at all."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"])
+    code, out, _ = find(capsys, config, "ccloop")
+    assert code == 0
+    assert [Path(line) for line in out] == [(tmp_path / "base" / "ccloop")]
+    assert Path(out[0]).is_dir()
+
+
+def test_stdout_carries_nothing_but_paths(tmp_path, capsys):
+    """Everything on stdout is consumed as a path. A count, a header or a
+    "did you mean" line there would be read as one."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop", "ccloop-extra"])
+    code, out, err = find(capsys, config, "ccloop")
+    assert code == 0
+    assert all(Path(line).is_dir() for line in out)
+    assert err.strip() == "2 matches for 'ccloop', showing all"
+
+
+def test_a_single_hit_needs_no_commentary(tmp_path, capsys):
+    config = registry_on_disk(tmp_path, tracked=["ccloop"])
+    assert find(capsys, config, "ccloop")[2] == ""
+
+
+def test_untracked_is_findable(tmp_path, capsys):
+    """Findability is not about "do we sync it" but "has a human said this is
+    a project worth pointing an agent at"."""
+    config = registry_on_disk(tmp_path, untracked=["mine"])
+    code, out, _ = find(capsys, config, "mine")
+    assert (code, len(out)) == (0, 1)
+
+
+def test_ignored_is_never_findable(tmp_path, capsys):
+    """Ignored is the one class that means "must not appear in any result"."""
+    config = registry_on_disk(tmp_path, ignored=["scratch"])
+    code, out, _ = find(capsys, config, "scratch")
+    assert (code, out) == (1, [])
+
+
+def test_an_entry_that_is_not_on_disk_is_not_returned(tmp_path, capsys):
+    """The Registry can go stale. Checking each hit means it can only ever
+    cost an answer, never produce a path to something absent (ADR-0001)."""
+    config = registry_on_disk(tmp_path, tracked=["gone", "here"],
+                              missing=["gone"])
+    code, out, _ = find(capsys, config, "*")
+    assert (code, [Path(p).name for p in out]) == (0, ["here"])
+
+
+def test_nothing_found_exits_1(tmp_path, capsys):
+    """Distinct from exit 2: the registry was fine, the answer is just no."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"])
+    code, out, err = find(capsys, config, "nonsense")
+    assert (code, out, err) == (1, [], "")
+
+
+def test_hits_come_back_ranked(tmp_path, capsys):
+    config = registry_on_disk(tmp_path, tracked=[
+        "ccloop-tools/notes", "my-ccloop", "ccloop-extra", "z/ccloop"])
+    code, out, _ = find(capsys, config, "ccloop")
+    assert [Path(p).name for p in out] == [
+        "ccloop", "ccloop-extra", "my-ccloop", "notes"]
+
+
+def test_an_empty_query_is_refused(tmp_path, capsys):
+    """An agent interpolating an unset variable would otherwise be handed
+    every path in the tree and a success code."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"])
+    with pytest.raises(SystemExit) as exc:
+        sourceget.main(["find", "", "-c", str(config)])
+    assert exc.value.code == 2
+
+
+def test_json_reports_the_consequence_not_the_class(tmp_path, capsys):
+    """`synced` rather than a class name: what an agent needs to know is that
+    sync pulls over this checkout, so work left there is lost."""
+    config = registry_on_disk(tmp_path, tracked=["theirs"], untracked=["mine"])
+    code, out, err = find(capsys, config, "*", "--json")
+    payload = json.loads("\n".join(out))
+    assert code == 0
+    assert payload["query"] == "*"
+    assert payload["count"] == 2
+    assert {m["name"]: m["synced"] for m in payload["matches"]} == {
+        "theirs": True, "mine": False}
+    assert all(Path(m["path"]).is_dir() for m in payload["matches"])
+    assert payload["matches"][0]["remote"] == "git@example.com:mine.git"
+
+
+def test_json_is_silent_on_stderr(tmp_path, capsys):
+    """The count line would land in the middle of a parsed stream for anyone
+    redirecting stderr into stdout."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop", "ccloop-extra"])
+    assert find(capsys, config, "ccloop", "--json")[2] == ""
+
+
+def test_json_still_exits_1_when_nothing_matched(tmp_path, capsys):
+    config = registry_on_disk(tmp_path, tracked=["ccloop"])
+    code, out, _ = find(capsys, config, "nonsense", "--json")
+    assert code == 1
+    assert json.loads("\n".join(out))["count"] == 0
