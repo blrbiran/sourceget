@@ -314,16 +314,63 @@ def load_registry(path: Path) -> Registry:
     return registry
 
 
+# --------------------------------------------------------------------------
+# matching a query against a Repository identity
+# --------------------------------------------------------------------------
+
+# Ranked best first. The basename outranks the rest of the path because an
+# agent asking for "ccloop" wants the project of that name, not the unrelated
+# one that merely sits under a directory called ccloop. A glob ranks last: it
+# is the deliberate query, so it needs no help winning.
+RANK_EXACT, RANK_PREFIX, RANK_SUBSTRING, RANK_PATH, RANK_GLOB = range(5)
+
+
+def rank(query: str, identity: str) -> tuple[int, str] | None:
+    """Sort key for one candidate, or None when the query does not match.
+
+    Case-insensitive throughout: several directories in a tree carry capitals
+    and an agent will type them lowercase. fnmatchcase on already-lowered
+    strings rather than fnmatch, whose own case folding is platform-dependent
+    (it folds on Windows and not on macOS).
+
+    The glob is anchored on the whole identity, which is what sync's matching
+    has always done.
+    """
+    query = query.lower()
+    identity = identity.lower()
+    base = identity.rsplit("/", 1)[-1]
+
+    if base == query:
+        level = RANK_EXACT
+    elif base.startswith(query):
+        level = RANK_PREFIX
+    elif query in base:
+        level = RANK_SUBSTRING
+    elif query in identity:
+        level = RANK_PATH
+    elif fnmatch.fnmatchcase(identity, query):
+        level = RANK_GLOB
+    else:
+        return None
+    # Ties alphabetical: two projects of the same name under different parents
+    # have no reason to prefer one, and a stable order beats dictionary order.
+    return level, identity
+
+
+def match(query: str, identity: str) -> bool:
+    """Whether a query selects a Repository at all.
+
+    sync only filters and find also ranks, but both ask the same question, so
+    they ask it of one function. Two implementations had already diverged
+    once: `sync ecc` matched nothing while the directory ECC sat on disk.
+    """
+    return rank(query, identity) is not None
+
+
 def select(repos: list[Repo], patterns: list[str]) -> list[Repo]:
     if not patterns:
         return repos
-    picked = []
-    for repo in repos:
-        for pat in patterns:
-            if pat in repo.dir or fnmatch.fnmatch(repo.dir, pat):
-                picked.append(repo)
-                break
-    return picked
+    return [r for r in repos if any(match(pat, r.dir) for pat in patterns)]
 
 
 def jstr(value: str) -> str:

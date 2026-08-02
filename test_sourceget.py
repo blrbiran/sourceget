@@ -346,3 +346,97 @@ def test_unparseable_output_leaves_the_registry_untouched(tmp_path, monkeypatch)
     with pytest.raises(ValueError):
         sourceget.write_registry(path, make_registry(tmp_path))
     assert path.read_text(encoding="utf-8") == original
+
+
+# --------------------------------------------------------------------------
+# matching and ranking
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("query, identity", [
+    ("ecc", "ECC"),
+    ("ECC", "ecc"),
+    ("Loop/CC", "loop/ccloop"),
+    ("sk*", "SKILLS"),
+    ("*CC*", "loop/ccloop"),
+])
+def test_matching_ignores_case(query, identity):
+    """Eight directories in this tree carry capitals and an agent will type
+    them lowercase. Before this, `sync ecc` matched nothing while ECC existed
+    on disk — an inconsistency an agent cannot debug."""
+    assert sourceget.match(query, identity)
+
+
+@pytest.mark.parametrize("query, identity", [
+    ("nope", "loop/ccloop"),
+    ("ccloop/", "loop/ccloop"),
+    ("cc*", "loop/ccloop"),  # glob anchors on the whole identity, as sync always did
+])
+def test_what_does_not_match(query, identity):
+    assert not sourceget.match(query, identity)
+    assert sourceget.rank(query, identity) is None
+
+
+@pytest.mark.parametrize("query, identity, level", [
+    ("ccloop", "ccloop", sourceget.RANK_EXACT),
+    ("ccloop", "ccloop-extra", sourceget.RANK_PREFIX),
+    ("ccloop", "my-ccloop", sourceget.RANK_SUBSTRING),
+    ("ccloop", "ccloop-tools/notes", sourceget.RANK_PATH),
+    ("cc?oop", "ccloop", sourceget.RANK_GLOB),
+])
+def test_the_basename_outranks_the_path(query, identity, level):
+    """An agent asking for "ccloop" wants the project called ccloop, not the
+    unrelated one that merely lives under a directory of that name. A glob
+    ranks last: it is the deliberate query, so it needs no help winning."""
+    assert sourceget.rank(query, identity)[0] == level
+
+
+def test_a_nested_identity_ranks_on_its_last_segment(tmp_path):
+    """loop/ccloop is the project ccloop; the leading segment is where it
+    happens to sit."""
+    assert sourceget.rank("ccloop", "loop/ccloop")[0] == sourceget.RANK_EXACT
+
+
+def test_ranking_order_is_the_documented_one():
+    """A literal query cannot reach the glob level, so the four literal levels
+    are ordered here and the glob level is pinned by the constants below."""
+    identities = ["z/ccloop", "my-ccloop", "ccloop-extra", "ccloop-tools/notes"]
+    ordered = sorted(identities, key=lambda i: sourceget.rank("ccloop", i))
+    assert ordered == ["z/ccloop", "ccloop-extra", "my-ccloop",
+                       "ccloop-tools/notes"]
+    assert (sourceget.RANK_EXACT < sourceget.RANK_PREFIX
+            < sourceget.RANK_SUBSTRING < sourceget.RANK_PATH
+            < sourceget.RANK_GLOB)
+
+
+def test_ties_are_alphabetical():
+    """Two projects of the same name under different parents have no reason to
+    prefer one; a stable order beats dictionary order."""
+    identities = ["z/ccloop", "a/ccloop", "m/ccloop"]
+    assert sorted(identities, key=lambda i: sourceget.rank("ccloop", i)) == [
+        "a/ccloop", "m/ccloop", "z/ccloop"
+    ]
+
+
+def test_match_and_rank_cannot_drift():
+    """find ranks and sync only filters, but both ask the same question. One
+    implementation is the point — two would diverge the way they already had."""
+    identities = ["ccloop", "loop/ccloop", "ECC", "unrelated", "cc?oop"]
+    for query in ["ccloop", "ECC", "cc*", "*cc*", "", "nope"]:
+        for identity in identities:
+            assert sourceget.match(query, identity) == (
+                sourceget.rank(query, identity) is not None
+            ), (query, identity)
+
+
+def test_sync_selection_is_case_insensitive():
+    """The behavioural half of the rename: `sync ecc` starts matching ECC."""
+    repos = [sourceget.Repo(index=0, dir="ECC", remote=""),
+             sourceget.Repo(index=1, dir="other", remote="")]
+    assert [r.dir for r in sourceget.select(repos, ["ecc"])] == ["ECC"]
+
+
+def test_sync_with_no_pattern_selects_everything():
+    repos = [sourceget.Repo(index=0, dir="a", remote=""),
+             sourceget.Repo(index=1, dir="b", remote="")]
+    assert sourceget.select(repos, []) == repos
