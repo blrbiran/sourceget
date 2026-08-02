@@ -1,0 +1,79 @@
+# sourceget
+
+Keeps a tree of git checkouts in sync, and answers "where does project X live?"
+for humans and AI agents. This file is the glossary — terms only, no
+implementation.
+
+## Language
+
+### The tree
+
+**Base Dir**:
+The single root directory under which every Repository lives. Declared once in
+the Registry; all Repository identities are paths relative to it.
+_Avoid_: root, workspace, code dir
+
+**Repository**:
+A directory containing `.git`, found by walking Base Dir, identified by its
+path relative to Base Dir — one or more segments, e.g. `rtk` or `loop/ccloop`.
+_Avoid_: project, repo dir, checkout
+
+**Nested Repository**:
+Any git checkout inside a Repository. Never discovered, never listed, never
+findable. Scanning stops at a Repository, so submodules, git worktrees, and
+vendored clones are excluded by one rule without telling them apart — their
+content duplicates something already reachable at the top level.
+_Avoid_: submodule (too narrow — worktrees and vendored clones are the bulk)
+
+**Intermediate Directory**:
+A directory under Base Dir that is not a Repository. It is descended into, and
+its name becomes a leading segment of the Repository identities beneath it
+(`loop/`, `writing/`).
+
+### The registry
+
+**Registry**:
+The declared classification of every known Repository, and the sole source of
+truth for Lookup. A Repository absent from the Registry cannot be found even
+when it exists on disk.
+_Avoid_: config, repos.json, the list
+
+**Tracked**:
+Synced by this tool, and findable. Someone else's project that we follow. A
+Tracked Repository is a disposable reference copy: sync pulls over it, so local
+edits are lost or block the next sync.
+_Avoid_: managed, followed
+
+**Untracked**:
+Never synced, but findable. A project whose git operations its owner drives on
+their own schedule; the path still has to be discoverable, and the working tree
+is theirs to keep.
+_Avoid_: excluded, skipped
+
+**Ignored**:
+Never synced, never findable. Scratch and temporary checkouts that must not
+appear in any result.
+
+### Operations
+
+**Lookup**:
+Resolving a fuzzy name to absolute paths of Repositories. Answers only from the
+Registry, and only for paths that exist on disk — an absolute path to something
+that is not there is worse than no answer at all.
+_Avoid_: search, query
+
+**Drift**:
+Disagreement between the Registry and the disk. Always reported, never repaired
+implicitly. A stale Registry is the failure this tool guards against, because a
+Lookup answered from one is a confident wrong answer.
+
+**Unclassified Repository**:
+Drift in the disk-has-it direction: a Repository on disk absent from all three
+classes. Every command that walks the tree reports these; only scan resolves
+them.
+_Avoid_: new repo, untracked (that word is taken)
+
+**Stale Entry**:
+Drift in the registry-has-it direction: a classified Repository missing from
+disk. Normal for a Tracked entry not yet cloned; a dead entry for an Untracked
+or Ignored one.
