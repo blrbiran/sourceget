@@ -409,6 +409,56 @@ def walk_repositories(base_dir: Path) -> list[str]:
     return sorted(found)
 
 
+TRACKED, UNTRACKED, IGNORED, SKIP = "tracked", "untracked", "ignored", "skip"
+
+# Both spellings, and nothing else. A permanent decision must not be read out
+# of the first letter of free text: "i don't know" is not an answer of Ignored.
+CHOICES = {
+    "t": TRACKED, "tracked": TRACKED,
+    "u": UNTRACKED, "untracked": UNTRACKED,
+    "i": IGNORED, "ignored": IGNORED,
+    "s": SKIP, "skip": SKIP,
+}
+
+
+def registry_class(registry: Registry, identity: str) -> str:
+    if identity in registry.tracked:
+        return TRACKED
+    if identity in registry.untracked:
+        return UNTRACKED
+    return IGNORED
+
+
+def self_identity(base_dir: Path, script: Path | None = None) -> str | None:
+    """The Repository holding the running script, if it is under Base Dir.
+
+    Resolving first is what makes this work when sourceget is invoked through
+    ~/.local/bin/sourceget: the symlink is followed to the real file, which
+    lives inside Base Dir.
+    """
+    here = (script or Path(__file__)).resolve().parent
+    for candidate in [here, *here.parents]:
+        if candidate == base_dir or not candidate.is_relative_to(base_dir):
+            return None
+        if (candidate / ".git").exists():
+            return candidate.relative_to(base_dir).as_posix()
+    return None
+
+
+def ask(identity: str) -> str:
+    while True:
+        try:
+            answer = input(
+                f"{identity}  [t]racked / [u]ntracked / [i]gnored / [s]kip? ")
+        except EOFError:
+            # No stdin. Same outcome as Ctrl-C: nothing is written.
+            raise KeyboardInterrupt
+        choice = CHOICES.get(answer.strip().lower())
+        if choice:
+            return choice
+        print("  answer t, u, i or s")
+
+
 def report_drift(drift: Drift) -> None:
     """One line, never a prompt.
 
@@ -1001,6 +1051,42 @@ reference copy and keep no work there. It says what the consequence is, which
 is the part that matters at the point of use.
 """
 
+SCAN_DESCRIPTION = """\
+Classify every repository under base_dir that the Registry does not know.
+
+Walks base_dir and stops descending at each repository, so submodules, git
+worktrees and vendored clones inside one are never offered. Each unknown
+repository is then asked about, one at a time:
+
+  [t]racked    synced by this tool, and findable. A disposable reference
+               copy: sync pulls over it, so work left there is lost.
+  [u]ntracked  never synced, but findable. Its owner drives its git.
+  [i]gnored    never synced, never findable.
+  [s]kip       ask again next time. The other three are permanent.
+
+The checkout this script lives in is classified Untracked without asking,
+with a notice: the answer is always the same, and asking again on every
+machine is noise.
+
+Nothing is written until every question has been answered, so Ctrl-C leaves
+the Registry exactly as it was. A half-classified Registry would give you no
+way to tell which answers had been recorded.
+
+Entries with nothing on disk are reported and never removed: a Tracked one is
+simply a repository not cloned yet.
+
+--json is the non-interactive mode. It asks nothing - a prompt would hang an
+agent on stdin - and only reports.
+
+stdout  the prompts and a summary
+        with --json, one object: {base_dir, unclassified, stale:[{name, class}]}
+stderr  directories that could not be read, and any fatal error
+exit    0 nothing is left unclassified
+        1 repositories are still unclassified (found, or skipped)
+        2 unusable Registry, or the Registry could not be written
+        130 interrupted; nothing was written
+"""
+
 HELP_DESCRIPTION = """\
 Print help for sourceget, or for one command. The same as --help.
 
@@ -1074,6 +1160,16 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
     find.add_argument("--json", action="store_true",
                       help="print one JSON object instead of bare paths")
 
+    scan = sub.add_parser(
+        "scan",
+        parents=[common],
+        help="classify repositories the Registry does not know",
+        description=SCAN_DESCRIPTION,
+        formatter_class=HelpFormatter,
+    )
+    scan.add_argument("--json", action="store_true",
+                      help="report instead of asking; never touches stdin")
+
     sub.add_parser(
         "help",
         help="print help for sourceget or for one command",
@@ -1102,7 +1198,70 @@ def main(argv: list[str]) -> int:
         return run_help(parser, commands, args.topic)
     if args.command == "find":
         return cmd_find(args)
+    if args.command == "scan":
+        return cmd_scan(args)
     return cmd_sync(args)
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    config_path = resolve_config_path(args.config)
+    registry = load_registry(config_path)
+    drift = find_drift(registry, walk_repositories(registry.base_dir))
+
+    if args.json:
+        print(json.dumps({
+            "base_dir": str(registry.base_dir),
+            "unclassified": drift.unclassified,
+            "stale": [{"name": name, "class": registry_class(registry, name)}
+                      for name in drift.stale],
+        }, ensure_ascii=False, indent=2))
+        return 1 if drift.unclassified else 0
+
+    if drift.stale:
+        print(f"stale: {len(drift.stale)} classified repositories are not on "
+              f"disk, left alone (normal for a Tracked entry not cloned yet)")
+    if not drift.unclassified:
+        print("nothing to classify")
+        return 0
+
+    me = self_identity(registry.base_dir)
+    answers: dict[str, str] = {}
+    for identity in drift.unclassified:
+        if identity == me:
+            # The answer is always the same, and asking again on every machine
+            # is noise. A notice, not a silent decision.
+            answers[identity] = UNTRACKED
+            print(f"{identity}: untracked, without asking - this is sourceget itself")
+            continue
+        answers[identity] = ask(identity)
+
+    # Only now, with every question answered. An interrupted scan leaves the
+    # registry exactly as it found it, because a half-classified one gives the
+    # owner no way to tell which answers were recorded.
+    recorded = 0
+    for identity, choice in answers.items():
+        if choice == SKIP:
+            continue
+        if choice == IGNORED:
+            registry.ignored.append(identity)
+        else:
+            # Untracked keeps a URL too, so find --json can report a remote
+            # without shelling out to git for every hit.
+            url = read_origin(registry.base_dir / identity, DEFAULT_TIMEOUT)
+            target = registry.tracked if choice == TRACKED else registry.untracked
+            target[identity] = url
+        recorded += 1
+
+    if recorded:
+        try:
+            write_registry(config_path, registry)
+        except (OSError, ValueError) as exc:
+            die(f"cannot write {config_path}: {exc}")
+        print(f"recorded {recorded} classification(s) in {config_path}")
+    skipped = sum(1 for choice in answers.values() if choice == SKIP)
+    if skipped:
+        print(f"{skipped} left unclassified; scan will ask again")
+    return 1 if skipped else 0
 
 
 def cmd_find(args: argparse.Namespace) -> int:

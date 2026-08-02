@@ -782,3 +782,160 @@ def test_sync_never_prompts_about_drift(tmp_path, capsys, monkeypatch):
 def test_a_tree_that_matches_the_registry_says_nothing(tmp_path, capsys):
     config = registry_on_disk(tmp_path, tracked=["a"], as_repos=True)
     assert "drift" not in sync_run(capsys, config)[1]
+
+
+# --------------------------------------------------------------------------
+# scan
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_git_calls(monkeypatch):
+    """scan reads each checkout's origin; the tmp trees here have no remotes."""
+    monkeypatch.setattr(sourceget, "read_origin",
+                        lambda path, timeout: f"git@example.com:{path.name}.git")
+
+
+def replies(monkeypatch, *answers):
+    """Feed scan's prompts. Running out of answers is a test failure, not a
+    hang: it means scan asked more questions than the test expected."""
+    remaining = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(remaining))
+
+
+def scan_run(capsys, config, *argv):
+    code = sourceget.main(["scan", *argv, "-c", str(config)])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_scan_json_reports_what_nobody_has_classified(tmp_path, capsys):
+    """Exit 1 so a check in a loop notices without parsing anything."""
+    config = registry_on_disk(tmp_path, tracked=["known"], as_repos=True)
+    make_repo(tmp_path / "base", "stranger")
+    code, out, _ = scan_run(capsys, config, "--json")
+    assert code == 1
+    assert json.loads(out)["unclassified"] == ["stranger"]
+
+
+def test_scan_json_exits_0_on_a_clean_tree(tmp_path, capsys):
+    config = registry_on_disk(tmp_path, tracked=["known"], as_repos=True)
+    code, out, _ = scan_run(capsys, config, "--json")
+    assert code == 0
+    assert json.loads(out)["unclassified"] == []
+
+
+def test_scan_json_says_which_class_a_stale_entry_was_in(tmp_path, capsys):
+    """A tracked entry with nothing on disk is one not cloned yet; an
+    untracked or ignored one is a dead entry. Same drift, different verdict."""
+    config = registry_on_disk(tmp_path, tracked=["not-yet"], untracked=["dead"],
+                              missing=["not-yet", "dead"], as_repos=True)
+    code, out, _ = scan_run(capsys, config, "--json")
+    assert json.loads(out)["stale"] == [
+        {"name": "not-yet", "class": "tracked"},
+        {"name": "dead", "class": "untracked"},
+    ]
+
+
+def test_scan_json_never_asks(tmp_path, capsys, monkeypatch):
+    """A prompt would hang an agent on stdin, which is the whole reason this
+    mode exists."""
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted"))
+    config = registry_on_disk(tmp_path, tracked=["known"], as_repos=True)
+    make_repo(tmp_path / "base", "stranger")
+    assert scan_run(capsys, config, "--json")[0] == 1
+
+
+def test_each_answer_lands_in_its_class(tmp_path, capsys, monkeypatch, no_git_calls):
+    config = registry_on_disk(tmp_path, as_repos=True)
+    for name in ["theirs", "mine", "junk"]:
+        make_repo(tmp_path / "base", name)
+    replies(monkeypatch, "u", "t", "i")  # asked in disk order: junk, mine, theirs
+    code, _, _ = scan_run(capsys, config)
+    registry = sourceget.load_registry(config)
+    assert code == 0
+    assert registry.untracked == {"junk": "git@example.com:junk.git"}
+    assert registry.tracked == {"mine": "git@example.com:mine.git"}
+    assert registry.ignored == ["theirs"]
+
+
+def test_ignored_is_recorded_without_a_url(tmp_path, capsys, monkeypatch, no_git_calls):
+    """A remote for something never synced and never findable is noise."""
+    config = registry_on_disk(tmp_path, as_repos=True)
+    make_repo(tmp_path / "base", "scratch")
+    replies(monkeypatch, "i")
+    scan_run(capsys, config)
+    assert json.loads(config.read_text(encoding="utf-8"))["ignored_repos"] == ["scratch"]
+
+
+def test_skip_leaves_the_question_open(tmp_path, capsys, monkeypatch, no_git_calls):
+    """Skip means "ask again next time"; the other three are permanent."""
+    config = registry_on_disk(tmp_path, as_repos=True)
+    make_repo(tmp_path / "base", "undecided")
+    replies(monkeypatch, "s")
+    code, _, _ = scan_run(capsys, config)
+    registry = sourceget.load_registry(config)
+    assert code == 1  # still unclassified
+    assert (registry.tracked, registry.untracked, registry.ignored) == ({}, {}, [])
+
+
+def test_an_unreadable_answer_is_asked_again(tmp_path, capsys, monkeypatch, no_git_calls):
+    config = registry_on_disk(tmp_path, as_repos=True)
+    make_repo(tmp_path / "base", "one")
+    replies(monkeypatch, "yes please", "", "t")
+    scan_run(capsys, config)
+    assert list(sourceget.load_registry(config).tracked) == ["one"]
+
+
+def test_an_interrupted_scan_writes_nothing(tmp_path, capsys, monkeypatch, no_git_calls):
+    """Half a classified registry is worse than none: the owner would have no
+    way to tell which answers had been recorded."""
+    config = registry_on_disk(tmp_path, as_repos=True)
+    for name in ["one", "two"]:
+        make_repo(tmp_path / "base", name)
+    before = config.read_text(encoding="utf-8")
+
+    def interrupt(prompt=""):
+        if interrupt.asked:
+            raise KeyboardInterrupt
+        interrupt.asked = True
+        return "t"
+    interrupt.asked = False
+    monkeypatch.setattr("builtins.input", interrupt)
+
+    with pytest.raises(KeyboardInterrupt):
+        sourceget.main(["scan", "-c", str(config)])
+    assert config.read_text(encoding="utf-8") == before
+
+
+def test_sourceget_itself_is_never_asked_about(tmp_path, capsys, monkeypatch, no_git_calls):
+    """The answer is always the same, and asking again on every machine is
+    noise. It is Untracked: its owner drives its git on their own schedule."""
+    config = registry_on_disk(tmp_path, as_repos=True)
+    make_repo(tmp_path / "base", "sourceget")
+    monkeypatch.setattr(sourceget, "self_identity", lambda base, script=None: "sourceget")
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted"))
+    code, out, _ = scan_run(capsys, config)
+    assert code == 0
+    assert list(sourceget.load_registry(config).untracked) == ["sourceget"]
+    assert "sourceget" in out  # a notice, not a silent decision
+
+
+def test_self_identity_follows_the_bin_symlink(tmp_path):
+    """Installed as ~/.local/bin/sourceget, __file__ is the symlink; resolving
+    it lands on the real file inside base_dir."""
+    base = tmp_path / "base"
+    script = make_repo(base, "tool") / "sourceget.py"
+    script.write_text("", encoding="utf-8")
+    link = tmp_path / "bin-sourceget"
+    link.symlink_to(script)
+    assert sourceget.self_identity(base, script=link) == "tool"
+
+
+def test_a_script_outside_base_dir_is_nobody(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    elsewhere = tmp_path / "elsewhere" / "sourceget.py"
+    elsewhere.parent.mkdir()
+    elsewhere.write_text("", encoding="utf-8")
+    assert sourceget.self_identity(base, script=elsewhere) is None
