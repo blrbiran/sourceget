@@ -14,6 +14,7 @@ import fnmatch
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -89,6 +90,9 @@ class Registry:
     """
 
     base_dir: Path
+    # base_dir as authored, kept so a rewrite does not expand ~ and pin the
+    # registry to the machine that happened to run scan first.
+    base_dir_raw: str
     tracked: dict[str, str]  # directory relative to base_dir -> remote URL
     untracked: dict[str, str]
     ignored: list[str]
@@ -285,6 +289,7 @@ def load_registry(path: Path) -> Registry:
 
     registry = Registry(
         base_dir=Path(os.path.expanduser(base_raw)).resolve(),
+        base_dir_raw=base_raw,
         tracked=repo_map(cfg, "tracked_repos", path),
         untracked=repo_map(cfg, "untracked_repos", path),
         ignored=repo_list(cfg, "ignored_repos", path),
@@ -321,64 +326,87 @@ def select(repos: list[Repo], patterns: list[str]) -> list[Repo]:
     return picked
 
 
-def patch_config(path: Path, discovered: dict[str, str]) -> None:
-    """Write discovered remotes back by targeted text substitution.
+def jstr(value: str) -> str:
+    """One JSON string. ensure_ascii=False: the registry is a file its owner
+    reads, and \\u6587\\u6863 helps nobody."""
+    return json.dumps(value, ensure_ascii=False)
 
-    Deliberately NOT json.load -> mutate -> json.dump: that would reflow the
-    whole file and destroy the hand-maintained column alignment.
+
+def dump_map(class_key: str, entries: dict[str, str], comma: bool) -> list[str]:
+    tail = "," if comma else ""
+    if not entries:
+        return [f"  {jstr(class_key)}: {{}}{tail}"]
+    width = max(len(jstr(key)) for key in entries) + 1  # + the colon
+    lines = [f"  {jstr(class_key)}: {{"]
+    last = len(entries) - 1
+    for i, (key, url) in enumerate(entries.items()):
+        label = jstr(key) + ":"
+        lines.append(f"    {label:<{width}} {jstr(url)}{',' if i < last else ''}")
+    lines.append(f"  }}{tail}")
+    return lines
+
+
+def dump_list(class_key: str, entries: list[str], comma: bool) -> list[str]:
+    tail = "," if comma else ""
+    if not entries:
+        return [f"  {jstr(class_key)}: []{tail}"]
+    lines = [f"  {jstr(class_key)}: ["]
+    last = len(entries) - 1
+    for i, key in enumerate(entries):
+        lines.append(f"    {jstr(key)}{',' if i < last else ''}")
+    lines.append(f"  ]{tail}")
+    return lines
+
+
+def dump_registry(registry: Registry) -> str:
+    """Render a Registry as the JSON text that goes on disk.
+
+    Column alignment is regenerated rather than preserved. The hand-maintained
+    alignment this replaces had already drifted in several entries, and a
+    writer that has to protect it cannot express "insert a key" or "create a
+    missing list" — which is exactly what scan needs.
     """
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        print(f"warning: cannot read {path} for write-back: {exc}", file=sys.stderr)
-        return
+    lines = ["{", f"  {jstr('base_dir')}: {jstr(registry.base_dir_raw)},", ""]
+    lines += dump_map("tracked_repos", registry.tracked, comma=True) + [""]
+    lines += dump_map("untracked_repos", registry.untracked, comma=True) + [""]
+    lines += dump_list("ignored_repos", registry.ignored, comma=False)
+    lines.append("}")
+    return "\n".join(lines) + "\n"
 
-    new_text = text
-    stuck: list[str] = []
-    for key, url in discovered.items():
-        key_json = re.escape(json.dumps(key))
-        pattern = re.compile(key_json + r"(\s*:\s*)(\"[ \t]*\"|null)")
-        replacement = json.dumps(key) + r"\g<1>" + json.dumps(url).replace("\\", "\\\\")
-        patched, n = pattern.subn(replacement, new_text)
-        if n != 1:
-            stuck.append(f"{key} (matched {n} times)")
-            continue
-        new_text = patched
 
-    if stuck:
-        print(
-            "warning: could not write back: " + ", ".join(stuck),
-            file=sys.stderr,
-        )
+def write_registry(path: Path, registry: Registry) -> None:
+    """Write the Registry out, keeping one backup and checking its own output.
 
-    if new_text == text:
-        return
+    Raises (OSError, ValueError) instead of warning: the caller has either
+    just spent the owner's attention answering scan's questions or discovered
+    something worth keeping, and a write that quietly did not happen is only
+    noticed much later, when the registry answers a Lookup wrong.
+    """
+    text = dump_registry(registry)
 
-    # Second guard: the patched text must parse, and every target key must
-    # hold exactly the expected URL. Rather no write than a broken config.
-    try:
-        parsed = json.loads(new_text, object_pairs_hook=no_dup_keys)
-        repos = parsed["repos"]
-        for key, url in discovered.items():
-            if key in stuck:
-                continue
-            if repos.get(key) != url:
-                raise ValueError(f"{key!r} did not round-trip")
-    except (ValueError, KeyError, TypeError) as exc:
-        print(
-            f"warning: write-back aborted, {path} left untouched: {exc}",
-            file=sys.stderr,
-        )
-        return
+    # The registry has no version history (docs/adr/0002), so the generated
+    # text has to prove itself before it is allowed to replace the old one.
+    # This guard already caught a real formatter bug during the migration.
+    parsed = json.loads(text, object_pairs_hook=no_dup_keys)
+    expected = {
+        "base_dir": registry.base_dir_raw,
+        "tracked_repos": registry.tracked,
+        "untracked_repos": registry.untracked,
+        "ignored_repos": registry.ignored,
+    }
+    if parsed != expected:
+        raise ValueError(f"generated registry does not round-trip: {path}")
+    for class_key in ("tracked_repos", "untracked_repos"):
+        if list(parsed[class_key]) != list(expected[class_key]):
+            raise ValueError(f"generated registry reordered '{class_key}'")
 
-    try:
-        path.write_text(new_text, encoding="utf-8")
-    except OSError as exc:
-        print(f"warning: cannot write {path}: {exc}", file=sys.stderr)
-        return
-    written = len(discovered) - len(stuck)
-    if written > 0:
-        print(f"  wrote {written} remote URL(s) back to {path.name}")
+    if path.exists():
+        shutil.copy2(path, path.with_name(path.name + ".bak"))
+    # Replace rather than truncate-and-write: a crash halfway through would
+    # otherwise leave a registry that is neither the old one nor the new one.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 # --------------------------------------------------------------------------
@@ -463,14 +491,15 @@ def read_origin(path: Path, timeout: int) -> str:
 
 def fill_blank_remotes(
     repos: list[Repo],
+    registry: Registry,
     config_path: Path,
     opts: Options,
     write_back: bool,
 ) -> None:
-    """Resolve empty config values from each repo's on-disk origin.
+    """Resolve empty registry values from each repo's on-disk origin.
 
     Serial on purpose: every call is a fast local git command, and the
-    config file must be fully written before the thread pool starts.
+    registry must be fully written before the thread pool starts.
     """
     blanks = [r for r in repos if not r.remote]
     if not blanks:
@@ -480,10 +509,16 @@ def fill_blank_remotes(
         url = read_origin(opts.base_dir / repo.dir, opts.timeout)
         if url:
             repo.remote = url
+            registry.tracked[repo.dir] = url
             discovered[repo.dir] = url
             print(f"  discovered  {repo.dir}  ->  {url}")
     if discovered and write_back and not opts.dry_run:
-        patch_config(config_path, discovered)
+        try:
+            write_registry(config_path, registry)
+        except (OSError, ValueError) as exc:
+            print(f"warning: {config_path} left untouched: {exc}", file=sys.stderr)
+        else:
+            print(f"  wrote {len(discovered)} remote URL(s) to {config_path.name}")
 
 
 # --------------------------------------------------------------------------
@@ -803,7 +838,8 @@ def main(argv: list[str]) -> int:
     print(f"=== Syncing {len(repos)} repos into {base_dir} "
           f"(jobs={args.jobs}{mode}) ===")
 
-    fill_blank_remotes(repos, config_path, opts, write_back=not args.no_write_back)
+    fill_blank_remotes(repos, registry, config_path, opts,
+                       write_back=not args.no_write_back)
     print()
 
     total = len(repos)

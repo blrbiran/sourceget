@@ -224,3 +224,125 @@ def test_there_is_no_fallback_next_to_the_script(monkeypatch):
     assert Path(sourceget.__file__).resolve().parent not in (
         sourceget.DEFAULT_CONFIG.parents
     )
+
+
+# --------------------------------------------------------------------------
+# writing the registry back
+# --------------------------------------------------------------------------
+
+
+def make_registry(tmp_path, **overrides) -> sourceget.Registry:
+    fields = dict(
+        base_dir=Path(tmp_path),
+        base_dir_raw=str(tmp_path),
+        tracked={"a": "git@example.com:a.git", "sub/b": ""},
+        untracked={"c": "git@example.com:c.git"},
+        ignored=["scratch"],
+    )
+    fields.update(overrides)
+    return sourceget.Registry(**fields)
+
+
+def value_columns(text: str, class_key: str) -> list[int]:
+    """Column at which each value starts inside one class block."""
+    lines = text.splitlines()
+    start = lines.index(f'  "{class_key}": {{') + 1
+    end = next(i for i in range(start, len(lines)) if lines[i].startswith("  }"))
+    return [line.index('"', line.index(":") + 1) for line in lines[start:end]]
+
+
+def test_a_registry_survives_a_write_and_a_read(tmp_path):
+    """One write path serves all three mutations (fill a blank URL, add an
+    entry, drop one), so the only thing worth asserting is that whatever the
+    Registry holds is what comes back off disk."""
+    path = tmp_path / "repos.json"
+    written = make_registry(tmp_path)
+    sourceget.write_registry(path, written)
+    assert sourceget.load_registry(path) == written
+
+
+def test_an_empty_registry_survives_a_write_and_a_read(tmp_path):
+    """The shape a fresh init produces, before scan has classified anything."""
+    path = tmp_path / "repos.json"
+    written = make_registry(tmp_path, tracked={}, untracked={}, ignored=[])
+    sourceget.write_registry(path, written)
+    assert sourceget.load_registry(path) == written
+
+
+def test_non_ascii_directories_stay_readable(tmp_path):
+    """The registry is a file its owner reads. \\u6587\\u6863 helps nobody."""
+    path = tmp_path / "repos.json"
+    written = make_registry(tmp_path, tracked={"文档/笔记": "git@example.com:n.git"})
+    sourceget.write_registry(path, written)
+    assert "文档/笔记" in path.read_text(encoding="utf-8")
+    assert sourceget.load_registry(path) == written
+
+
+def test_base_dir_is_written_as_authored(tmp_path):
+    """Expanding ~ on the first rewrite would pin the registry to one machine,
+    which is the opposite of what the fixed home path buys."""
+    path = tmp_path / "repos.json"
+    sourceget.write_registry(path, make_registry(
+        tmp_path, base_dir=Path.home() / "code", base_dir_raw="~/code"))
+    assert '"base_dir": "~/code"' in path.read_text(encoding="utf-8")
+
+
+def test_declaration_order_survives_a_rewrite(tmp_path):
+    """sync reports in registry order; a rewrite that sorted the entries would
+    silently reshuffle every later report."""
+    path = tmp_path / "repos.json"
+    sourceget.write_registry(path, make_registry(
+        tmp_path, tracked={"z": "", "a": "", "m": ""}))
+    assert list(sourceget.load_registry(path).tracked) == ["z", "a", "m"]
+
+
+def test_alignment_is_regenerated_not_preserved(tmp_path):
+    """The hand-maintained alignment this replaces had already drifted in
+    several entries. Regenerating it is what lets one writer handle inserts."""
+    text = sourceget.dump_registry(make_registry(tmp_path, tracked={
+        "a": "git@example.com:a.git",
+        "a-much-longer-directory": "git@example.com:b.git",
+        "mid": "git@example.com:c.git",
+    }))
+    columns = value_columns(text, "tracked_repos")
+    assert len(set(columns)) == 1, text
+
+
+def test_the_generated_text_is_json_with_a_trailing_newline(tmp_path):
+    text = sourceget.dump_registry(make_registry(tmp_path))
+    assert text.endswith("}\n")
+    json.loads(text)  # raises if the hand-built commas are wrong
+
+
+def test_the_previous_registry_is_backed_up(tmp_path):
+    """The registry has no version history (docs/adr/0002), so the one
+    backup is the only undo scan offers."""
+    path = tmp_path / "repos.json"
+    path.write_text('{"base_dir": "/old"}', encoding="utf-8")
+    sourceget.write_registry(path, make_registry(tmp_path))
+    assert (tmp_path / "repos.json.bak").read_text(encoding="utf-8") == (
+        '{"base_dir": "/old"}'
+    )
+
+
+def test_a_formatter_bug_leaves_the_registry_untouched(tmp_path, monkeypatch):
+    """The round-trip check already caught a real formatter bug during the
+    migration. Half a registry is worse than a failed write."""
+    path = tmp_path / "repos.json"
+    original = '{"base_dir": "/old", "tracked_repos": {"keep": ""}}'
+    path.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(sourceget, "dump_registry", lambda reg: '{"base_dir": "/old"}')
+    with pytest.raises(ValueError):
+        sourceget.write_registry(path, make_registry(tmp_path))
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_unparseable_output_leaves_the_registry_untouched(tmp_path, monkeypatch):
+    """A missing comma is the formatter bug that is easiest to write."""
+    path = tmp_path / "repos.json"
+    original = '{"base_dir": "/old"}'
+    path.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(sourceget, "dump_registry", lambda reg: "{oops")
+    with pytest.raises(ValueError):
+        sourceget.write_registry(path, make_registry(tmp_path))
+    assert path.read_text(encoding="utf-8") == original
