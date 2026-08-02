@@ -1,21 +1,23 @@
-# Handoff — implementing find / scan / registry move
+# Handoff — find / scan / registry move, implemented
 
 ## Executive summary
 
-1. A design-only session settled three new features; **no code was written**.
-   `sourceget.py` is untouched and still works against its old config path.
-2. Read first, in order: [`CONTEXT.md`](../../CONTEXT.md) (vocabulary),
-   [`docs/adr/`](../adr/) (two decisions and why), and
-   [`repos.example.json`](../../repos.example.json) (the new config schema).
-3. Your job is the code. The behaviour contract that is *not* in those files is
-   the table in [Decisions](#decisions-not-recorded-elsewhere) below — treat it
-   as settled, not as suggestions.
-4. `~/.sourceget/repos.json` already exists with the migrated registry. Do not
-   regenerate it; do not commit it; it is deliberately outside version control.
-5. The registry is deliberately incomplete — see [Landmines](#landmines) before
-   you "fix" it.
-6. This repository has a **public** origin. Never write a private repository
-   name, path, or remote identity into a tracked file.
+1. The work this document used to plan is **done, committed and pushed**.
+   `sourceget` is installed at `~/.local/bin/sourceget` and answers from
+   `~/.sourceget/repos.json`.
+2. Read [`README.md`](../../README.md) first — it is the contract for all four
+   commands. [`CONTEXT.md`](../../CONTEXT.md) is the glossary,
+   [`docs/adr/`](../adr/) the two structural decisions.
+3. 105 tests: `python3 -m pytest test_sourceget.py -q`. Keep them green.
+4. **Never write to `~/.sourceget/repos.json`.** Point tests at a copy with
+   `-c`. It is the only copy of a list with no version history.
+5. **Do not classify the 8 unclassified repositories** under Base Dir — they
+   are the owner's fixtures for exercising `scan` interactively.
+6. This repository's origin is public, and commits reach it immediately (see
+   [Open items](#open-items)). Never put a private repository name, path or
+   remote into a tracked file.
+7. Nothing is blocked. `git log --oneline` shows nine implementation commits,
+   each explaining one decision in its message.
 
 ---
 
@@ -23,99 +25,89 @@
 
 | | |
 |---|---|
-| Code | Untouched. `sourceget.py` still resolves its config next to itself. |
-| Docs | `CONTEXT.md`, `docs/adr/0001`, `docs/adr/0002`, `repos.example.json` — committed in the design-docs commit (`git log --oneline -- CONTEXT.md` finds it). |
-| Registry | `~/.sourceget/repos.json` written and verified: 39 tracked, 1 untracked, 0 ignored, no stale entries. |
-| Working tree | Clean apart from this document. |
+| Code | `sourceget.py`, one file, stdlib only, Python 3.9 floor. Four commands: `sync` / `find` / `scan` / `help`. |
+| Tests | `test_sourceget.py`, 105 passing. They build registries in `tmp_path` and never read the real one. |
+| Docs | `README.md` (commands, exit codes, registry format, an agent section), `CONTEXT.md` (glossary), `docs/adr/` (the two decisions). |
+| Install | `install.sh`, idempotent; refuses to replace a symlink or file it did not create, and never touches an existing Registry. |
+| Registry | `~/.sourceget/repos.json`: 39 Tracked, 1 Untracked, 0 Ignored. Untouched throughout the implementation — verified by mtime. |
+| Old config | The in-repo `repos.json` is gone from the working tree and the index, and is git-ignored. Its 39 entries were verified identical in the migrated Registry first. Pushed history keeps its copy, deliberately not rewritten. |
+| Tree | 48 repositories on disk = 40 classified + 8 unclassified, 0 stale. Walk costs ~26 ms. |
 
-The old `repos.json` is still in the repository and still tracked, on purpose —
-removing it before the code moves would leave a window where the tool is broken.
+Per-change rationale lives in the commit messages; do not re-derive it here.
+`git log --oneline -- sourceget.py` finds them, newest last:
 
-## Decisions not recorded elsewhere
+```
+Read the registry from ~/.sourceget/repos.json
+Write the registry through one formatter instead of regex patches
+Match queries case-insensitively, through one ranked function
+Put every command behind an explicit subcommand
+Add find, answering only from the registry
+Walk the tree, and name the two directions drift runs in
+Have sync report drift, in one line, and repair nothing
+Add scan, the only command that resolves drift
+Retire the in-repo config, and document the tool
+```
 
-Settled with the owner one question at a time. The *why* for the two structural
-ones is in `docs/adr/`; everything below is the behaviour contract.
+## Decisions taken during implementation
 
-### Command surface
+The original contract left these open. All are settled, tested, and documented
+where a user or an agent would look — this list exists so you do not reopen
+them by accident. Reasoning is in the named place, not repeated here.
 
-| | |
+| Decision | Where it is written down |
 |---|---|
-| Subcommands | `sync` / `find` / `scan` / `help`. All explicit — no implicit default, so a directory named `find` stays syncable as `sync find`. |
-| Install | `~/.local/bin/sourceget` symlinked to `sourceget.py` (+x). Matches the existing convention in that directory. |
-| Config lookup | `--config` > `$SOURCEGET_CONFIG` > `~/.sourceget/repos.json`. **No** fallback to a script-adjacent file. Missing config exits 2 with a copy-pasteable init command. |
-| `help` | `help` and `help <cmd>` alias `--help`. Each subcommand's description must state its exit codes and its stdout/stderr split — that is the part an agent needs and a human does not. No `help --json`. |
-| `--json` | `find` and `scan` only. Not `sync`: its output is a progress report, and its exit code already carries the outcome. |
-
-### find
-
-| | |
-|---|---|
-| Source | Registry only (ADR-0001), Tracked + Untracked, Ignored never. |
-| Existence | Every candidate is verified on disk before being returned. A path to something absent is worse than no answer. |
-| Matching | Case-insensitive substring + glob. Eight repositories in this tree carry capitals, and an agent will type them lowercase. |
-| Ranking | basename exact > basename prefix > basename substring > full relative-path substring > glob. Ties alphabetical. |
-| stdout | Absolute paths, one per line, nothing else. |
-| stderr | On multiple hits, one line: `N matches for 'q', showing all`. Silent under `--json`. |
-| Exit | 0 hit, 1 no hit. 2 stays reserved for config errors. |
-| `--json` | `{"query", "count", "matches":[{"name","path","synced","remote"}]}`. `synced` rather than a class name, because what an agent needs to know is the consequence: `true` means sync pulls over this checkout, so treat it as read-only. |
-
-### scan
-
-| | |
-|---|---|
-| Discovery | Walk Base Dir; on hitting a `.git`, record and stop descending. |
-| Prompt | One repository at a time: `[t]racked` / `[u]ntracked` / `[i]gnored` / `[s]kip`. Skip means "ask again next time"; the other three are permanent. |
-| Write | Only after every question is answered. Ctrl-C writes nothing — never leave a half-classified registry. |
-| Self | The checkout containing the running script is classified Untracked **without asking**, with a notice. The answer is always the same, and asking again on every machine is noise. Detect via `Path(__file__).resolve()`, which follows the bin symlink to the real file inside Base Dir. |
-| `--json` | Non-interactive. Reports unclassified repositories and stale entries. Exit 1 if any unclassified, 0 if clean. Interactive prompting would hang an agent on stdin. |
-
-### sync
-
-| | |
-|---|---|
-| Drift | Reports unclassified repositories in one line at the top, never prompts. |
-| Matching | Shares one `match()` with `find`, so both are case-insensitive. Previously `sync ecc` matched nothing while the directory `ECC` existed; that inconsistency is the kind an agent cannot debug. |
-| Stale entries | Reported, never deleted automatically. Normal for a Tracked entry not yet cloned. |
-
-### Config writes
-
-| | |
-|---|---|
-| Method | `json.load` → mutate → **own formatter** that re-aligns values. Column alignment is regenerated, not preserved. |
-| Delete | The regex implementation in `patch_config` goes. It exists to protect hand-maintained alignment that 5 of 39 entries had already lost, and it cannot express "insert a key" or "create a missing list". All three write operations — fill blank URL, add entry, drop entry — go through one path. |
-| Safety | Copy to `repos.json.bak` (single, overwritten) before writing; re-parse the generated text and assert the intended keys round-trip before committing it to disk. This guard already caught a real formatter bug during the migration. |
-| Keys | `base_dir`, `tracked_repos` (dir → URL), `untracked_repos` (dir → URL), `ignored_repos` (list). Untracked keeps a URL so `find --json` can report `remote` without shelling out to git per hit; scan fills it from the checkout's origin, empty string when there is none. Ignored is a bare list — a URL for something never synced and never findable is noise. |
-
-## Open items
-
-1. **Retiring the old config.** `git rm --cached repos.json`, add it to
-   `.gitignore`, and delete the working copy only once the new path is proven.
-   This belongs in the same commit as the code change, not before it. The
-   already-pushed history keeps its copy — deliberately not rewritten.
+| Existence is `is_dir()`, not `exists()` — a repository is a directory | docstring of `find_repos`, README |
+| An empty `find` query exits 2 rather than returning the whole tree | `sourceget help find`, README |
+| Globs anchor on the whole identity, as `sync` always did (`*cc*`, not `cc*`) | `rank()` docstring, tests |
+| `scan` accepts `t`/`u`/`i`/`s` or the full word only — no first-letter match on free text | `CHOICES` comment, README |
+| A closed stdin is treated exactly like Ctrl-C: nothing is written | `ask()` |
+| `scan` exit 1 means "still unclassified" in both modes; a failed write is 2 | `sourceget help scan` |
+| The drift line goes to stdout, with the rest of the progress report | `sourceget help sync` |
+| `Registry.base_dir_raw` keeps `~` unexpanded so a rewrite does not pin the file to one machine | dataclass comment, test |
+| Writes use a `.bak` **and** an atomic replace (owner-approved addition to the original contract) | `write_registry` docstring |
+| A directory in two classes, a duplicate in one, or the old `repos` schema all exit 2 | `load_registry`, tests |
+| `find --json`'s `name` is the identity relative to `base_dir` | README, tests |
 
 ## Landmines
 
-- **Do not complete the registry.** Eight checkouts under Base Dir are
-  deliberately left unclassified: they are the owner's fixtures for exercising
-  `scan`'s interactive classification. Classifying them by hand destroys the
-  only realistic test case. `scan` should find exactly eight of them.
-- **Self-reference.** sourceget lives inside its own Base Dir. Anything that
-  walks the tree will find the tool itself.
-- **Python 3.9.** The default `python3` here is 3.9. `sourceget.py` relies on
-  `from __future__ import annotations` for its `str | None` hints — keep it.
-- **The rename is behavioural.** `sync ecc` starts matching `ECC`. Intended, but
-  say so in the help text.
-- **`--config` still has to work** for anyone who kept a config elsewhere.
+- **The 8 unclassified repositories are fixtures.** Classifying them by hand
+  destroys the owner's only realistic test of `scan`'s interactive path.
+  `scan --json` must keep reporting exactly 8 and exiting 1.
+- **The real Registry is private and has no history.** Never point a test,
+  a script or an interactive `scan` at it. Copy it and use `-c`.
+- **The public origin.** Verify before committing:
+  `git grep -il <name>` over tracked files, and `git log --all -S<name>`.
+- **Python 3.9.** `from __future__ import annotations` is what keeps the
+  `str | None` hints working; `Path.is_relative_to` is the newest API used.
+- **Interactive `rm` alias.** In this shell `rm` prompts and, with no stdin,
+  silently does nothing. Use `command rm -f` when a deletion must happen, and
+  check afterwards.
+
+## Open items
+
+1. **Commits reach the public remote without an explicit push.** Nine commits
+   arrived at `origin/main` during a session in which `git push` was never
+   run; there is no hook in `.git/hooks` and no push alias, so the mechanism
+   is outside the repository. Nothing private was exposed — every commit was
+   checked before it was made, and the whole history was re-checked — but
+   treat any commit here as immediately public.
+2. **The interactive `scan` test is still the owner's to run.** The path is
+   verified against a synthetic tree and against the real tree with a Registry
+   copy (all 8 skipped), but nobody has yet classified the fixtures for real.
+3. **Pre-existing lint.** `die()` is annotated `-> "typing.NoReturn"` with a
+   `# noqa: F821` and no `typing` import. Harmless under
+   `from __future__ import annotations`; left alone as it predates this work.
 
 ## Suggested skills
 
-- `mattpocock-skills:implement` — for the build itself.
-- `mattpocock-skills:tdd` — the matching, ranking, and formatter round-trip are
-  small pure functions and the natural place to start with tests.
-- `mattpocock-skills:domain-modeling` — if any term shifts, update `CONTEXT.md`
+- `superpowers:test-driven-development` — the whole file was built this way;
+  every behaviour above has a test that states *why* it matters. Match it.
+- `superpowers:verification-before-completion` — the standard here is evidence
+  (exit codes, counts, mtimes), not "should work".
+- `mattpocock-skills:domain-modeling` — if a term shifts, update `CONTEXT.md`
   in the same commit rather than letting it drift.
-- `mattpocock-skills:code-review` or the `ecc:python-reviewer` agent before the
-  final commit.
+- `ecc:python-reviewer` or `mattpocock-skills:code-review` before a commit
+  that changes behaviour.
 
-The project's own `CLAUDE.md` rules apply — in particular surgical changes,
-loud failure, and the per-task token budget.
+The project's own `CLAUDE.md` applies — in particular surgical changes and
+failing loud.
