@@ -440,3 +440,67 @@ def test_sync_with_no_pattern_selects_everything():
     repos = [sourceget.Repo(index=0, dir="a", remote=""),
              sourceget.Repo(index=1, dir="b", remote="")]
     assert sourceget.select(repos, []) == repos
+
+
+# --------------------------------------------------------------------------
+# the command surface
+# --------------------------------------------------------------------------
+
+
+def parse(argv):
+    parser, _ = sourceget.build_parser()
+    return parser.parse_args(argv)
+
+
+def exits(argv, code):
+    """Run main() and assert the exit code, whether it returned or raised."""
+    try:
+        assert sourceget.main(argv) == code
+    except SystemExit as exc:
+        assert exc.code == code
+
+
+def test_a_bare_invocation_asks_for_a_command():
+    """No implicit default. The cost of guessing is a directory named `find`
+    that could never be synced again."""
+    exits([], 2)
+
+
+def test_a_directory_named_find_stays_syncable():
+    args = parse(["sync", "find"])
+    assert (args.command, args.patterns) == ("sync", ["find"])
+
+
+def test_an_unknown_command_exits_2():
+    exits(["nonsense"], 2)
+
+
+def test_help_lists_the_commands(capsys):
+    exits(["help"], 0)
+    out = capsys.readouterr().out
+    for command in ["sync", "help"]:
+        assert command in out
+
+
+def test_help_for_a_command_states_its_exit_codes(capsys):
+    """The exit codes and the stdout/stderr split are the part of the help an
+    agent needs and a human mostly does not. If they are not here, an agent
+    has to discover them by trial."""
+    exits(["help", "sync"], 0)
+    out = capsys.readouterr().out
+    assert "exit" in out
+    assert "stdout" in out and "stderr" in out
+
+
+def test_help_for_an_unknown_command_exits_2():
+    exits(["help", "nonsense"], 2)
+
+
+def test_help_has_no_json(capsys):
+    """Help is prose for a reader; the machine-readable surface is find --json
+    and scan --json."""
+    exits(["help", "--json"], 2)
+
+
+def test_the_config_option_is_available_per_command(tmp_path):
+    assert parse(["sync", "-c", str(tmp_path)]).config == tmp_path

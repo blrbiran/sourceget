@@ -824,38 +824,136 @@ def report(results: list[Result], base_dir: Path, elapsed: float) -> int:
 # --------------------------------------------------------------------------
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
+# The descriptions below are laid out by hand and must survive verbatim;
+# defaults are stated in the option help where they are worth knowing, rather
+# than appended to every option by ArgumentDefaultsHelpFormatter.
+HelpFormatter = argparse.RawDescriptionHelpFormatter
+
+
+DESCRIPTION = """\
+Keep a tree of git checkouts in sync, and answer "where does project X live?"
+
+Every command reads the Registry from --config, else $SOURCEGET_CONFIG, else
+~/.sourceget/repos.json. There is no fallback to a file beside this script.
+"""
+
+EPILOG = """\
+Commands are always explicit: there is no default, so a directory named
+`find` stays syncable as `sourceget sync find`.
+
+Exit 2 always means unusable input - a missing or malformed Registry, or a
+command line this tool cannot parse.
+"""
+
+SYNC_DESCRIPTION = """\
+Clone or update every Tracked repository, in parallel.
+
+Only Tracked repositories are synced. sync pulls over the checkout, so a
+Tracked one is a disposable reference copy; Untracked and Ignored are never
+touched.
+
+Patterns match case-insensitively against the directory relative to base_dir,
+as a substring or a glob, so `sync ecc` selects the directory ECC. With no
+pattern, every Tracked repository is synced.
+
+stdout  one progress line per repository, then a summary
+stderr  registry write-back warnings, and any fatal error
+exit    0 everything synced
+        1 at least one repository failed
+        2 unusable Registry, or a pattern that matched nothing
+"""
+
+HELP_DESCRIPTION = """\
+Print help for sourceget, or for one command. The same as --help.
+
+There is no --json here: help is prose for a reader, and the machine-readable
+surface is `find --json` and `scan --json`.
+
+stdout  the help text
+stderr  nothing
+exit    0, or 2 for an unknown command
+"""
+
+
+def build_parser() -> tuple[argparse.ArgumentParser, dict]:
+    """The parser, and the map of command name -> its own parser.
+
+    The map is what `help <cmd>` prints from, so `help` cannot drift out of
+    step with the commands that actually exist.
+    """
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("-c", "--config", type=Path, default=None, metavar="PATH",
+                        help="registry path (default: $SOURCEGET_CONFIG, "
+                             "else ~/.sourceget/repos.json)")
+
     parser = argparse.ArgumentParser(
-        description="Sync every repository listed in repos.json, in parallel.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        prog="sourceget",
+        description=DESCRIPTION,
+        epilog=EPILOG,
+        formatter_class=HelpFormatter,
     )
-    parser.add_argument(
+    sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
+
+    sync = sub.add_parser(
+        "sync",
+        parents=[common],
+        help="clone or update every Tracked repository",
+        description=SYNC_DESCRIPTION,
+        formatter_class=HelpFormatter,
+    )
+    sync.add_argument(
         "patterns",
         nargs="*",
         help="only sync entries whose directory matches (substring or glob)",
     )
-    parser.add_argument("-c", "--config", type=Path, default=None,
-                        help="registry path (default: $SOURCEGET_CONFIG, "
-                             "else ~/.sourceget/repos.json)")
-    parser.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS)
-    parser.add_argument("-t", "--timeout", type=int, default=DEFAULT_TIMEOUT,
-                        help="per git command timeout, in seconds")
-    parser.add_argument(
+    sync.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS,
+                      help=f"repositories to sync in parallel "
+                           f"(default: {DEFAULT_JOBS})")
+    sync.add_argument("-t", "--timeout", type=int, default=DEFAULT_TIMEOUT,
+                      help=f"per git command timeout, in seconds "
+                           f"(default: {DEFAULT_TIMEOUT})")
+    sync.add_argument(
         "--prefer",
         choices=["ssh", "http"],
         default=None,
         help="rewrite remote URLs to this protocol when cloning "
-             "(default: use the config as written)",
+             "(default: use the Registry as written)",
     )
-    parser.add_argument("-n", "--dry-run", action="store_true",
-                        help="report what would happen, touch nothing")
-    parser.add_argument("--no-write-back", action="store_true",
-                        help="do not persist discovered remote URLs to the config")
-    return parser.parse_args(argv)
+    sync.add_argument("-n", "--dry-run", action="store_true",
+                      help="report what would happen, touch nothing")
+    sync.add_argument("--no-write-back", action="store_true",
+                      help="do not persist discovered remote URLs to the Registry")
+
+    sub.add_parser(
+        "help",
+        help="print help for sourceget or for one command",
+        description=HELP_DESCRIPTION,
+        formatter_class=HelpFormatter,
+    ).add_argument("topic", nargs="?", metavar="<command>",
+                   help="the command to describe")
+
+    return parser, sub.choices
+
+
+def run_help(parser: argparse.ArgumentParser, commands: dict, topic: str | None) -> int:
+    if topic is None:
+        parser.print_help()
+        return 0
+    if topic not in commands:
+        parser.error(f"unknown command {topic!r}")  # exits 2
+    commands[topic].print_help()
+    return 0
 
 
 def main(argv: list[str]) -> int:
-    args = parse_args(argv)
+    parser, commands = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "help":
+        return run_help(parser, commands, args.topic)
+    return cmd_sync(args)
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
     if args.jobs < 1:
         die("--jobs must be at least 1")
     if args.timeout < 1:
