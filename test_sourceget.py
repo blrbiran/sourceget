@@ -511,11 +511,16 @@ def test_the_config_option_is_available_per_command(tmp_path):
 # --------------------------------------------------------------------------
 
 
-def registry_on_disk(tmp_path, tracked=(), untracked=(), ignored=(), missing=()):
+def registry_on_disk(tmp_path, tracked=(), untracked=(), ignored=(), missing=(),
+                     as_repos=False):
     """A registry whose entries also exist as directories, except `missing`."""
     base = tmp_path / "base"
     for identity in list(tracked) + list(untracked) + list(ignored):
-        if identity not in missing:
+        if identity in missing:
+            continue
+        if as_repos:
+            make_repo(base, identity)
+        else:
             (base / identity).mkdir(parents=True)
     path = tmp_path / "repos.json"
     path.write_text(json.dumps({
@@ -729,3 +734,51 @@ def test_an_entry_with_nothing_on_disk_is_stale(tmp_path):
     registry = make_registry(tmp_path, tracked={"cloned": "", "not-yet": ""},
                              untracked={"gone": ""}, ignored=[])
     assert sourceget.find_drift(registry, ["cloned"]).stale == ["not-yet", "gone"]
+
+
+# --------------------------------------------------------------------------
+# sync, on top of the registry
+# --------------------------------------------------------------------------
+
+
+def sync_run(capsys, config, *argv):
+    """A dry run, so nothing on the network or on disk is touched."""
+    code = sourceget.main(["sync", "-n", *argv, "-c", str(config)])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_sync_reports_unclassified_repositories_in_one_line(tmp_path, capsys):
+    """A repository nobody has classified is invisible to find. Every command
+    that walks the tree has to say so, or the registry goes stale in silence."""
+    config = registry_on_disk(tmp_path, tracked=["known"], as_repos=True)
+    make_repo(tmp_path / "base", "stranger")
+    code, out, _ = sync_run(capsys, config)
+    noted = [line for line in out.splitlines() if line.startswith("drift:")]
+    assert code == 0
+    assert len(noted) == 1
+    assert "1 unclassified" in noted[0]
+
+
+def test_sync_reports_stale_entries_without_removing_them(tmp_path, capsys):
+    """A tracked entry with nothing on disk is perfectly normal — it is a
+    repository not cloned yet — so this is a note, never a repair."""
+    config = registry_on_disk(tmp_path, tracked=["cloned", "not-yet"],
+                              missing=["not-yet"], as_repos=True)
+    before = (tmp_path / "repos.json").read_text(encoding="utf-8")
+    code, out, _ = sync_run(capsys, config)
+    assert "1 stale" in out
+    assert (tmp_path / "repos.json").read_text(encoding="utf-8") == before
+
+
+def test_sync_never_prompts_about_drift(tmp_path, capsys, monkeypatch):
+    """sync runs unattended in a loop. Only scan asks questions."""
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted"))
+    config = registry_on_disk(tmp_path, tracked=["known"], as_repos=True)
+    make_repo(tmp_path / "base", "stranger")
+    assert sync_run(capsys, config)[0] == 0
+
+
+def test_a_tree_that_matches_the_registry_says_nothing(tmp_path, capsys):
+    config = registry_on_disk(tmp_path, tracked=["a"], as_repos=True)
+    assert "drift" not in sync_run(capsys, config)[1]

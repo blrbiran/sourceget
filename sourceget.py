@@ -409,6 +409,21 @@ def walk_repositories(base_dir: Path) -> list[str]:
     return sorted(found)
 
 
+def report_drift(drift: Drift) -> None:
+    """One line, never a prompt.
+
+    sync runs unattended, so it says what it saw and moves on; only scan
+    resolves drift, and nothing is ever repaired implicitly.
+    """
+    parts = []
+    if drift.unclassified:
+        parts.append(f"{len(drift.unclassified)} unclassified")
+    if drift.stale:
+        parts.append(f"{len(drift.stale)} stale")
+    if parts:
+        print(f"drift: {', '.join(parts)} - run 'sourceget scan' to review")
+
+
 def find_drift(registry: Registry, on_disk: list[str]) -> Drift:
     classified = set(registry.tracked) | set(registry.untracked) | set(registry.ignored)
     present = set(on_disk)
@@ -945,7 +960,12 @@ Patterns match case-insensitively against the directory relative to base_dir,
 as a substring or a glob, so `sync ecc` selects the directory ECC. With no
 pattern, every Tracked repository is synced.
 
-stdout  one progress line per repository, then a summary
+A one-line drift note comes first whenever the Registry and the disk disagree:
+repositories on disk in no class, and entries with nothing on disk. sync never
+prompts and never repairs either one - a stale Tracked entry is simply one not
+cloned yet. Only scan resolves drift.
+
+stdout  the drift note, then one progress line per repository, then a summary
 stderr  registry write-back warnings, and any fatal error
 exit    0 everything synced
         1 at least one repository failed
@@ -1146,6 +1166,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
     mode = ", dry-run" if args.dry_run else ""
     print(f"=== Syncing {len(repos)} repos into {base_dir} "
           f"(jobs={args.jobs}{mode}) ===")
+    report_drift(find_drift(registry, walk_repositories(base_dir)))
 
     fill_blank_remotes(repos, registry, config_path, opts,
                        write_back=not args.no_write_back)
