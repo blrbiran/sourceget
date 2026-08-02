@@ -14,9 +14,8 @@
 5. The 8 formerly-unclassified fixtures are spent: the owner classified them
    with interactive `scan` on 2026-08-02. `scan --json` now reports 0 and
    exits 0. Do not reclassify anything, and do not restore the old state.
-6. This repository's origin is public, and commits reach it immediately (see
-   [Open items](#open-items)). Never put a private repository name, path or
-   remote into a tracked file.
+6. This repository's origin is public, and the owner pushes promptly. Never
+   put a private repository name, path or remote into a tracked file.
 7. Nothing is blocked. `git log --oneline` shows nine implementation commits,
    each explaining one decision in its message.
 
@@ -86,12 +85,12 @@ them by accident. Reasoning is in the named place, not repeated here.
 
 ## Open items
 
-1. **Commits reach the public remote without an explicit push.** Nine commits
-   arrived at `origin/main` during a session in which `git push` was never
-   run; there is no hook in `.git/hooks` and no push alias, so the mechanism
-   is outside the repository. Nothing private was exposed — every commit was
-   checked before it was made, and the whole history was re-checked — but
-   treat any commit here as immediately public.
+1. **Resolved: the "automatic" push was the owner pushing by hand.** The nine
+   implementation commits reached `origin/main` because the owner pushed them
+   manually, outside the session; there is no hidden mechanism, and pushes
+   in later sessions confirm nothing fires on its own. The caution survives
+   in a simpler form: the origin is public and the owner pushes promptly, so
+   check every commit for private names before it is made.
 2. **Resolved: the owner ran the interactive `scan` for real** on 2026-08-02
    and classified all 8 fixtures (1 Tracked, 6 Untracked, 1 Ignored). The
    write went through `write_registry` — `.bak` plus atomic replace — as
