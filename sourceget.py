@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Sync a list of git repositories declared in repos.json.
+"""Sync a tree of git repositories declared in the Registry.
 
-Design notes live in prompt/tools/repo-sync-all.md. A few hard constraints
-are repeated inline where they matter, because breaking them silently
-regresses the script to a known-bad state.
+The Registry lives at ~/.sourceget/repos.json, outside this repository and
+outside version control; CONTEXT.md defines the vocabulary and docs/adr/
+records why. A few hard constraints are repeated inline where they matter,
+because breaking them silently regresses the script to a known-bad state.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
-DEFAULT_CONFIG = Path(__file__).resolve().parent / "repos.json"
+DEFAULT_CONFIG = Path.home() / ".sourceget" / "repos.json"
 DEFAULT_JOBS = 8
 DEFAULT_TIMEOUT = 600  # hermes-agent alone needs 171s per fetch negotiation
 SLOW_SECONDS = 10
@@ -75,6 +76,22 @@ class Result:
         """Compact form of `step` for the one-line failure list."""
         words = self.step.replace("git ", "", 1).split()
         return words[0] if words else "?"
+
+
+@dataclass
+class Registry:
+    """The declared classification of every known Repository.
+
+    Three structures rather than one flat list with a flag, because the
+    classes answer different questions: Tracked is synced and findable,
+    Untracked is findable only, Ignored is neither. Ignored carries no URL —
+    a remote for something never synced and never findable is noise.
+    """
+
+    base_dir: Path
+    tracked: dict[str, str]  # directory relative to base_dir -> remote URL
+    untracked: dict[str, str]
+    ignored: list[str]
 
 
 @dataclass
@@ -173,9 +190,78 @@ def no_dup_keys(pairs: list[tuple[str, object]]) -> dict:
     return dict(pairs)
 
 
-def load_config(path: Path) -> tuple[Path, list[Repo]]:
+INIT_HINT = """\
+create one, then run 'sourceget scan':
+
+mkdir -p ~/.sourceget && cat > ~/.sourceget/repos.json <<'JSON'
+{
+  "base_dir": "~/code",
+  "tracked_repos": {},
+  "untracked_repos": {},
+  "ignored_repos": []
+}
+JSON"""
+
+
+def resolve_config_path(explicit: Path | None) -> Path:
+    """--config > $SOURCEGET_CONFIG > ~/.sourceget/repos.json.
+
+    Deliberately no fallback to a repository-adjacent repos.json: two
+    registries silently coexisting would answer Lookups from the wrong one
+    (docs/adr/0002).
+    """
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    env = os.environ.get("SOURCEGET_CONFIG", "").strip()
+    if env:
+        return Path(env).expanduser()
+    return DEFAULT_CONFIG
+
+
+def check_dir(key: object, class_key: str, i: int, path: Path) -> None:
+    """A Repository identity is a relative path inside Base Dir, nothing else.
+
+    An absolute or escaping key would make Lookup hand out a path outside the
+    tree the owner vetted.
+    """
+    if not isinstance(key, str) or not key.strip():
+        die(f"{path}: empty directory at position {i + 1} in '{class_key}'")
+    p = Path(key)
+    if p.is_absolute() or ".." in p.parts:
+        die(f"{path}: {key!r} in '{class_key}' must be a relative path "
+            f"inside base_dir")
+
+
+def repo_map(cfg: dict, class_key: str, path: Path) -> dict[str, str]:
+    raw = cfg.get(class_key, {})
+    if not isinstance(raw, dict):
+        die(f"{path}: '{class_key}' must be an object of directory -> remote URL")
+    out: dict[str, str] = {}
+    for i, (key, value) in enumerate(raw.items()):
+        check_dir(key, class_key, i, path)
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            die(f"{path}: remote URL for {key!r} in '{class_key}' must be a "
+                f"string or empty")
+        out[key] = value.strip()
+    return out
+
+
+def repo_list(cfg: dict, class_key: str, path: Path) -> list[str]:
+    raw = cfg.get(class_key, [])
+    if not isinstance(raw, list):
+        die(f"{path}: '{class_key}' must be a list of directories")
+    for i, key in enumerate(raw):
+        check_dir(key, class_key, i, path)
+    return list(raw)
+
+
+def load_registry(path: Path) -> Registry:
     try:
         raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        die(f"no registry at {path}\n\n{INIT_HINT}")
     except OSError as exc:
         die(f"cannot read {path}: {exc}")
     try:
@@ -185,30 +271,42 @@ def load_config(path: Path) -> tuple[Path, list[Repo]]:
 
     if not isinstance(cfg, dict):
         die(f"{path}: top level must be an object")
+    if "repos" in cfg:
+        # Reading an old-schema file under the new one would produce an empty
+        # registry that answers every Lookup "not found" — a confident wrong
+        # answer, which is the failure this tool exists to prevent.
+        die(f"{path}: 'repos' is the old single-list schema. The registry now "
+            f"splits into 'tracked_repos', 'untracked_repos' and "
+            f"'ignored_repos'; see repos.example.json.")
+
     base_raw = cfg.get("base_dir")
     if not isinstance(base_raw, str) or not base_raw.strip():
         die(f"{path}: 'base_dir' must be a non-empty string")
-    repos_raw = cfg.get("repos")
-    if not isinstance(repos_raw, dict):
-        die(f"{path}: 'repos' must be an object of directory -> remote URL")
-    if not repos_raw:
-        die(f"{path}: 'repos' is empty")
 
-    base_dir = Path(os.path.expanduser(base_raw)).resolve()
+    registry = Registry(
+        base_dir=Path(os.path.expanduser(base_raw)).resolve(),
+        tracked=repo_map(cfg, "tracked_repos", path),
+        untracked=repo_map(cfg, "untracked_repos", path),
+        ignored=repo_list(cfg, "ignored_repos", path),
+    )
 
-    repos: list[Repo] = []
-    for i, (key, value) in enumerate(repos_raw.items()):
-        if not key.strip():
-            die(f"{path}: empty directory key at position {i + 1}")
-        p = Path(key)
-        if p.is_absolute() or ".." in p.parts:
-            die(f"{path}: {key!r} must be a relative path inside base_dir")
-        if value is None:
-            value = ""
-        if not isinstance(value, str):
-            die(f"{path}: remote URL for {key!r} must be a string or empty")
-        repos.append(Repo(index=i, dir=key, remote=value.strip()))
-    return base_dir, repos
+    # One directory in two classes gives contradictory answers to "sync it?"
+    # and "find it?". Refusing the file beats picking one silently.
+    seen: dict[str, str] = {}
+    for class_key, dirs in (
+        ("tracked_repos", registry.tracked),
+        ("untracked_repos", registry.untracked),
+        ("ignored_repos", registry.ignored),
+    ):
+        for key in dirs:
+            if key in seen:
+                if seen[key] == class_key:
+                    die(f"{path}: {key!r} appears twice in '{class_key}'")
+                die(f"{path}: {key!r} is in both '{seen[key]}' and "
+                    f"'{class_key}'")
+            seen[key] = class_key
+
+    return registry
 
 
 def select(repos: list[Repo], patterns: list[str]) -> list[Repo]:
@@ -654,7 +752,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         nargs="*",
         help="only sync entries whose directory matches (substring or glob)",
     )
-    parser.add_argument("-c", "--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("-c", "--config", type=Path, default=None,
+                        help="registry path (default: $SOURCEGET_CONFIG, "
+                             "else ~/.sourceget/repos.json)")
     parser.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS)
     parser.add_argument("-t", "--timeout", type=int, default=DEFAULT_TIMEOUT,
                         help="per git command timeout, in seconds")
@@ -679,8 +779,15 @@ def main(argv: list[str]) -> int:
     if args.timeout < 1:
         die("--timeout must be at least 1")
 
-    config_path = args.config.expanduser()
-    base_dir, repos = load_config(config_path)
+    config_path = resolve_config_path(args.config)
+    registry = load_registry(config_path)
+    base_dir = registry.base_dir
+    if not registry.tracked:
+        die(f"{config_path}: 'tracked_repos' is empty, nothing to sync")
+    repos = [
+        Repo(index=i, dir=key, remote=url)
+        for i, (key, url) in enumerate(registry.tracked.items())
+    ]
     repos = select(repos, args.patterns)
     if not repos:
         die("no repository matched the given patterns")
