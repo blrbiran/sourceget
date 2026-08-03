@@ -57,13 +57,32 @@ def test_the_three_classes_stay_apart(tmp_path):
     assert reg.ignored == ["scratch"]
 
 
-def test_declaration_order_is_preserved(tmp_path):
-    """sync reports in registry order, so load must not reorder the entries."""
+def test_a_hand_edited_unsorted_registry_is_normalised(tmp_path):
+    """Sorting on load as well as on write is what makes registry order a
+    property of the tool rather than of whoever last edited the file. sync
+    still reports in registry order; that order is now always alphabetical."""
     path = write(tmp_path, {
         "base_dir": str(tmp_path),
         "tracked_repos": {"z": "", "a": "", "m": ""},
+        "untracked_repos": {"y": "", "b": ""},
+        "ignored_repos": ["scratch", "aaa"],
     })
-    assert list(sourceget.load_registry(path).tracked) == ["z", "a", "m"]
+    registry = sourceget.load_registry(path)
+    assert list(registry.tracked) == ["a", "m", "z"]
+    assert list(registry.untracked) == ["b", "y"]
+    assert registry.ignored == ["aaa", "scratch"]
+
+
+def test_sorting_ignores_case(tmp_path):
+    """Eight entries in the real registry carry capitals. Codepoint order would
+    strand them all above the lowercase ones, away from their alphabetical
+    neighbours, in a file whose whole job is to be read by its owner."""
+    path = write(tmp_path, {
+        "base_dir": str(tmp_path),
+        "tracked_repos": {"Zed": "", "ast-grep": "", "ECC": ""},
+    })
+    assert list(sourceget.load_registry(path).tracked) == [
+        "ast-grep", "ECC", "Zed"]
 
 
 def test_base_dir_is_expanded_and_absolute(tmp_path):
@@ -287,13 +306,40 @@ def test_base_dir_is_written_as_authored(tmp_path):
     assert '"base_dir": "~/code"' in path.read_text(encoding="utf-8")
 
 
-def test_declaration_order_survives_a_rewrite(tmp_path):
-    """sync reports in registry order; a rewrite that sorted the entries would
-    silently reshuffle every later report."""
+def test_every_class_is_written_alphabetically(tmp_path):
+    """scan appends the answers it collects; without a sort on the way out, a
+    classification made today lands at the bottom of the file forever."""
     path = tmp_path / "repos.json"
     sourceget.write_registry(path, make_registry(
-        tmp_path, tracked={"z": "", "a": "", "m": ""}))
-    assert list(sourceget.load_registry(path).tracked) == ["z", "a", "m"]
+        tmp_path,
+        tracked={"z": "", "a": "", "m": ""},
+        untracked={"y": "", "b": ""},
+        ignored=["scratch", "aaa"]))
+    text = path.read_text(encoding="utf-8")
+    assert text.index('"a"') < text.index('"m"') < text.index('"z"')
+    assert text.index('"b"') < text.index('"y"')
+    assert text.index('"aaa"') < text.index('"scratch"')
+
+
+def test_a_writer_that_lost_the_sort_is_refused(tmp_path):
+    """The sort is now a guarantee the registry makes, so the write path has to
+    prove its own output holds it — the same standard the round-trip check
+    already applies to the JSON itself."""
+    path = tmp_path / "repos.json"
+    original = '{"base_dir": "/old"}'
+    path.write_text(original, encoding="utf-8")
+    monkeypatch_text = json.dumps({
+        "base_dir": str(tmp_path),
+        "tracked_repos": {"z": "", "a": ""},
+        "untracked_repos": {},
+        "ignored_repos": [],
+    })
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sourceget, "dump_registry", lambda reg: monkeypatch_text)
+        with pytest.raises(ValueError):
+            sourceget.write_registry(path, make_registry(
+                tmp_path, tracked={"z": "", "a": ""}, untracked={}, ignored=[]))
+    assert path.read_text(encoding="utf-8") == original
 
 
 def test_alignment_is_regenerated_not_preserved(tmp_path):

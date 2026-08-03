@@ -54,6 +54,11 @@ _Avoid_: excluded, skipped
 Never synced, never findable. Scratch and temporary checkouts that must not
 appear in any result.
 
+**Registry Order**:
+Alphabetical, ignoring case, in all three classes. A property of the tool
+rather than of whoever last edited the file: it is imposed both when the
+Registry is read and when it is written.
+
 ### Operations
 
 **Lookup**:

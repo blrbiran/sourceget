@@ -236,6 +236,18 @@ def check_dir(key: object, class_key: str, i: int, path: Path) -> None:
             f"inside base_dir")
 
 
+def sort_key(identity: str) -> tuple[str, str]:
+    """How the Registry orders every class, on the way in and on the way out.
+
+    Case-insensitive, because everything else in this tool already is and the
+    registry is a file its owner reads: codepoint order would strand the
+    entries carrying capitals above the rest, away from their alphabetical
+    neighbours. The raw identity breaks ties so two spellings of one name have
+    a fixed order rather than whichever the dictionary happened to hold.
+    """
+    return identity.lower(), identity
+
+
 def repo_map(cfg: dict, class_key: str, path: Path) -> dict[str, str]:
     raw = cfg.get(class_key, {})
     if not isinstance(raw, dict):
@@ -249,7 +261,7 @@ def repo_map(cfg: dict, class_key: str, path: Path) -> dict[str, str]:
             die(f"{path}: remote URL for {key!r} in '{class_key}' must be a "
                 f"string or empty")
         out[key] = value.strip()
-    return out
+    return {key: out[key] for key in sorted(out, key=sort_key)}
 
 
 def repo_list(cfg: dict, class_key: str, path: Path) -> list[str]:
@@ -258,7 +270,7 @@ def repo_list(cfg: dict, class_key: str, path: Path) -> list[str]:
         die(f"{path}: '{class_key}' must be a list of directories")
     for i, key in enumerate(raw):
         check_dir(key, class_key, i, path)
-    return list(raw)
+    return sorted(raw, key=sort_key)
 
 
 def load_registry(path: Path) -> Registry:
@@ -539,10 +551,12 @@ def dump_map(class_key: str, entries: dict[str, str], comma: bool) -> list[str]:
         return [f"  {jstr(class_key)}: {{}}{tail}"]
     width = max(len(jstr(key)) for key in entries) + 1  # + the colon
     lines = [f"  {jstr(class_key)}: {{"]
-    last = len(entries) - 1
-    for i, (key, url) in enumerate(entries.items()):
+    keys = sorted(entries, key=sort_key)
+    last = len(keys) - 1
+    for i, key in enumerate(keys):
         label = jstr(key) + ":"
-        lines.append(f"    {label:<{width}} {jstr(url)}{',' if i < last else ''}")
+        lines.append(f"    {label:<{width}} {jstr(entries[key])}"
+                     f"{',' if i < last else ''}")
     lines.append(f"  }}{tail}")
     return lines
 
@@ -552,6 +566,7 @@ def dump_list(class_key: str, entries: list[str], comma: bool) -> list[str]:
     if not entries:
         return [f"  {jstr(class_key)}: []{tail}"]
     lines = [f"  {jstr(class_key)}: ["]
+    entries = sorted(entries, key=sort_key)
     last = len(entries) - 1
     for i, key in enumerate(entries):
         lines.append(f"    {jstr(key)}{',' if i < last else ''}")
@@ -593,13 +608,19 @@ def write_registry(path: Path, registry: Registry) -> None:
         "base_dir": registry.base_dir_raw,
         "tracked_repos": registry.tracked,
         "untracked_repos": registry.untracked,
-        "ignored_repos": registry.ignored,
+        # scan appends its answers, so the in-memory list is the one thing here
+        # that is not sorted yet. Comparing against the sorted form is what
+        # keeps this a round-trip check rather than an order check.
+        "ignored_repos": sorted(registry.ignored, key=sort_key),
     }
     if parsed != expected:
         raise ValueError(f"generated registry does not round-trip: {path}")
-    for class_key in ("tracked_repos", "untracked_repos"):
-        if list(parsed[class_key]) != list(expected[class_key]):
-            raise ValueError(f"generated registry reordered '{class_key}'")
+    # Alphabetical order is a promise the Registry makes, so the writer has to
+    # prove its own output keeps it, to the same standard as the JSON itself.
+    for class_key in ("tracked_repos", "untracked_repos", "ignored_repos"):
+        keys = list(parsed[class_key])
+        if keys != sorted(keys, key=sort_key):
+            raise ValueError(f"generated registry did not sort '{class_key}'")
 
     if path.exists():
         shutil.copy2(path, path.with_name(path.name + ".bak"))

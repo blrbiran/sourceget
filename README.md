@@ -224,6 +224,10 @@ two Registries silently coexisting would mean answering from the wrong one.
   is noise.
 - A directory appearing in two classes, or twice in one, is refused outright
   rather than resolved silently.
+- All three classes are kept in alphabetical order, ignoring case. The order
+  is imposed both when the Registry is read and when it is written, so a
+  hand-edit that lands an entry in the wrong place fixes itself and `sync`'s
+  report order never depends on who typed last.
 
 [`repos.example.json`](repos.example.json) is the same thing as a file you can
 copy.
