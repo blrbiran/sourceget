@@ -107,12 +107,16 @@ Clones or updates every **Tracked** repository, in parallel. For each: `git
 pull`, then `git fetch --prune`, then `git submodule update` when there are
 submodules. Missing ones are cloned.
 
-Patterns match case-insensitively, as substring or glob, against the directory
-relative to `base_dir` — `sync ecc` selects a directory named `ECC`. With no
-pattern, everything Tracked is synced.
+Patterns name directories relative to `base_dir` and match the way `find`
+matches — exactly first, case-insensitively, falling back to substring and
+glob. `sync ccloop` syncs `ccloop` and not `ccloop-extra`; `sync loop` still
+pulls everything under `loop/`; `sync ecc` still selects a directory named
+`ECC`. With no pattern, everything Tracked is synced.
 
 | | |
 |---|---|
+| `-f`, `--fuzzy` | skip the exact stage; match as substring or glob |
+| `--case-sensitive` | match patterns literally |
 | `-n`, `--dry-run` | report what would happen, touch nothing |
 | `-j N`, `--jobs N` | repositories in parallel (default 8) |
 | `-t N`, `--timeout N` | per git command, in seconds (default 600) |
@@ -126,12 +130,37 @@ warning, not a failure.
 
 ### `sourceget find <query>`
 
-Prints absolute paths, one per line, best match first. The query matches
-case-insensitively, as substring or glob. `find '*'` lists everything
-findable.
+Prints absolute paths, one per line. The query **names a directory**, and is
+matched exactly: the whole identity, or its trailing segments. `ccloop` and
+`loop/ccloop` both name `loop/ccloop`; `oop` and `loop` name nothing. Case is
+ignored unless `--case-sensitive`.
 
-Hits are ranked: exact directory name, then a prefix of one, then a substring
-of one, then a match elsewhere in the path, then a glob. Ties are alphabetical.
+**An exact hit wins outright** — nothing merely similar is printed beside it:
+
+```console
+$ sourceget find ccloop
+/Users/you/code/loop/ccloop
+```
+
+When nothing matches exactly, `find` falls back to the looser question and
+says so on stderr:
+
+```console
+$ sourceget find cclo
+/Users/you/code/loop/ccloop
+no exact match for 'cclo', fell back to fuzzy
+```
+
+Fallback hits are ranked: exact directory name, then a prefix of one, then a
+substring of one, then a match elsewhere in the path, then a glob anchored on
+the whole identity. Ties are alphabetical. `find '*'` reaches everything
+findable through the fallback, since no directory is named `*`.
+
+| | |
+|---|---|
+| `-f`, `--fuzzy` | skip the exact stage; the behaviour of every earlier version |
+| `--case-sensitive` | match the query literally |
+| `-c PATH`, `--config PATH` | use this Registry |
 
 Every hit is checked on disk before it is printed, so a Registry that has gone
 stale can only ever cost you an answer — never hand back a path to something
@@ -250,6 +279,7 @@ Both machine-readable modes are non-interactive and never touch stdin.
 ```json
 {
   "query": "ripgrep",
+  "exact": true,
   "count": 1,
   "matches": [
     {
@@ -265,6 +295,12 @@ Both machine-readable modes are non-interactive and never touch stdin.
 `synced: true` means `sync` pulls over that checkout: treat it as a disposable
 reference copy and keep no work there. It reports the consequence rather than
 the class name, because the consequence is what matters at the point of use.
+
+`exact: false` means these paths came from the fallback (or from `-f`): the
+query named no repository, and what you are looking at merely resembles it.
+An agent that needs the repository it asked for, rather than one that looks
+like it, checks this field — `--json` is silent on stderr, so the note a human
+would see is not there.
 
 **`sourceget scan --json`** — exit `1` while anything is unclassified, `0`
 when clean:
@@ -282,8 +318,9 @@ or `ignored` it is a dead entry.
 
 Rules of thumb:
 
-- `find` prints **only** paths on stdout. The "N matches" note goes to stderr,
-  and is silenced entirely under `--json`.
+- `find` prints **only** paths on stdout. The fallback note and the "N matches"
+  note go to stderr, and are silenced entirely under `--json` — read `exact`
+  instead.
 - Do not run plain `scan` from an agent — it asks questions. Use `--json`.
 - `sourceget find X || handle-not-found` is safe: exit `1` is a real answer,
   exit `2` is a broken setup.
@@ -318,11 +355,11 @@ The full reasoning is
 python3 -m pytest test_sourceget.py -q
 ```
 
-105 tests, no dependencies beyond pytest. They build their own registries in
+131 tests, no dependencies beyond pytest. They build their own registries in
 temporary directories and never read the real one.
 
 - [`CONTEXT.md`](CONTEXT.md) — the vocabulary. Terms only, no implementation.
-- [`docs/adr/`](docs/adr/) — the two structural decisions and why.
+- [`docs/adr/`](docs/adr/) — the three structural decisions and why.
 - Python 3.9 is the floor (`Path.is_relative_to`); `from __future__ import
   annotations` is what keeps the `str | None` hints working there.
 

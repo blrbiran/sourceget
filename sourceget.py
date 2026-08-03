@@ -330,28 +330,55 @@ def load_registry(path: Path) -> Registry:
 # matching a query against a Repository identity
 # --------------------------------------------------------------------------
 
-# Ranked best first. The basename outranks the rest of the path because an
-# agent asking for "ccloop" wants the project of that name, not the unrelated
-# one that merely sits under a directory called ccloop. A glob ranks last: it
-# is the deliberate query, so it needs no help winning.
+# The exact stage. Naming the whole identity outranks naming its last
+# segments, because a query that spelled one candidate out in full has already
+# said which one it meant.
+RANK_IDENTITY, RANK_SEGMENT = range(2)
+
+# The fuzzy stage, ranked best first. The basename outranks the rest of the
+# path because an agent asking for "ccloop" wants the project of that name,
+# not the unrelated one that merely sits under a directory called ccloop. A
+# glob ranks last: it is the deliberate query, so it needs no help winning.
 RANK_EXACT, RANK_PREFIX, RANK_SUBSTRING, RANK_PATH, RANK_GLOB = range(5)
 
 
-def rank(query: str, identity: str) -> tuple[int, str] | None:
+def rank(query: str, identity: str, *, fuzzy: bool = False,
+         case_sensitive: bool = False) -> tuple[int, str] | None:
     """Sort key for one candidate, or None when the query does not match.
 
-    Case-insensitive throughout: several directories in a tree carry capitals
-    and an agent will type them lowercase. fnmatchcase on already-lowered
-    strings rather than fnmatch, whose own case folding is platform-dependent
-    (it folds on Windows and not on macOS).
+    Two stages, never mixed in one result set, so the two level scales above
+    do not have to share a numbering.
 
-    The glob is anchored on the whole identity, which is what sync's matching
-    has always done.
+    Exact (the default) means the directory name, whole: the identity itself,
+    or its trailing segments. `ccloop` and `loop/ccloop` both name
+    `loop/ccloop`; `oop` and `loop` name nothing. The whole identity has to
+    answer because that string is what find --json prints as `name`, and a
+    name this tool emits must be a name it accepts.
+
+    Fuzzy is the older, looser question, reached with --fuzzy or by falling
+    back: substring of the basename, then of the path, then a glob anchored on
+    the whole identity, which is what sync's matching has always done.
+
+    Case-insensitive unless asked otherwise: several directories in a tree
+    carry capitals and an agent will type them lowercase. fnmatchcase on
+    already-folded strings rather than fnmatch, whose own case folding is
+    platform-dependent (it folds on Windows and not on macOS).
     """
-    query = query.lower()
-    identity = identity.lower()
-    base = identity.rsplit("/", 1)[-1]
+    fold = (lambda s: s) if case_sensitive else str.lower
+    query = fold(query)
+    identity = fold(identity)
+    # Ties alphabetical: two projects of the same name under different parents
+    # have no reason to prefer one, and a stable order beats dictionary order.
+    tie = identity.lower()
 
+    if not fuzzy:
+        if identity == query:
+            return RANK_IDENTITY, tie
+        if query and identity.endswith("/" + query):
+            return RANK_SEGMENT, tie
+        return None
+
+    base = identity.rsplit("/", 1)[-1]
     if base == query:
         level = RANK_EXACT
     elif base.startswith(query):
@@ -364,19 +391,19 @@ def rank(query: str, identity: str) -> tuple[int, str] | None:
         level = RANK_GLOB
     else:
         return None
-    # Ties alphabetical: two projects of the same name under different parents
-    # have no reason to prefer one, and a stable order beats dictionary order.
-    return level, identity
+    return level, tie
 
 
-def match(query: str, identity: str) -> bool:
+def match(query: str, identity: str, *, fuzzy: bool = False,
+          case_sensitive: bool = False) -> bool:
     """Whether a query selects a Repository at all.
 
     sync only filters and find also ranks, but both ask the same question, so
     they ask it of one function. Two implementations had already diverged
     once: `sync ecc` matched nothing while the directory ECC sat on disk.
     """
-    return rank(query, identity) is not None
+    return rank(query, identity, fuzzy=fuzzy,
+                case_sensitive=case_sensitive) is not None
 
 
 @dataclass
@@ -505,8 +532,9 @@ class Match:
     key: tuple[int, str]  # from rank(), used to order the hits
 
 
-def find_repos(registry: Registry, query: str) -> list[Match]:
-    """Every findable Repository matching the query, best first.
+def collect(registry: Registry, query: str, *, fuzzy: bool,
+            case_sensitive: bool) -> list[Match]:
+    """Every findable Repository matching the query at one stage, best first.
 
     Answers from the Registry alone, never from a walk of Base Dir: that makes
     Lookup an allowlist of what the owner has vetted rather than a denylist of
@@ -521,7 +549,7 @@ def find_repos(registry: Registry, query: str) -> list[Match]:
     found: list[Match] = []
     for entries, synced in ((registry.tracked, True), (registry.untracked, False)):
         for identity, remote in entries.items():
-            key = rank(query, identity)
+            key = rank(query, identity, fuzzy=fuzzy, case_sensitive=case_sensitive)
             if key is None:
                 continue
             path = registry.base_dir / identity
@@ -533,10 +561,43 @@ def find_repos(registry: Registry, query: str) -> list[Match]:
     return found
 
 
-def select(repos: list[Repo], patterns: list[str]) -> list[Repo]:
+def find_repos(registry: Registry, query: str, *, fuzzy: bool = False,
+               case_sensitive: bool = False) -> tuple[list[Match], bool]:
+    """The hits, and whether they are the exact ones.
+
+    Exact first, and an exact hit wins outright: `find ccloop` returning
+    ccloop-extra alongside the answer is how a caller taking the first line
+    gets lucky rather than gets it right.
+
+    Falling back is all-or-nothing, so the flag describes the whole set. Under
+    --fuzzy the exact stage never runs and the answer is never the exact one,
+    even when a query happens to name a Repository.
+    """
+    if not fuzzy:
+        exact = collect(registry, query, fuzzy=False, case_sensitive=case_sensitive)
+        if exact:
+            return exact, True
+    return collect(registry, query, fuzzy=True,
+                   case_sensitive=case_sensitive), False
+
+
+def select(repos: list[Repo], patterns: list[str], *, fuzzy: bool = False,
+           case_sensitive: bool = False) -> tuple[list[Repo], bool]:
+    """The repositories a sync should touch, and whether the patterns were
+    exact. Same two stages as find, so one rule covers both commands: `sync
+    ccloop` syncs ccloop, and `sync loop` still pulls all of loop/ because no
+    repository is named `loop` and the fallback catches it."""
     if not patterns:
-        return repos
-    return [r for r in repos if any(match(pat, r.dir) for pat in patterns)]
+        return repos, True
+    if not fuzzy:
+        exact = [r for r in repos
+                 if any(match(pat, r.dir, case_sensitive=case_sensitive)
+                        for pat in patterns)]
+        if exact:
+            return exact, True
+    return [r for r in repos
+            if any(match(pat, r.dir, fuzzy=True, case_sensitive=case_sensitive)
+                   for pat in patterns)], False
 
 
 def jstr(value: str) -> str:
@@ -1027,9 +1088,12 @@ Only Tracked repositories are synced. sync pulls over the checkout, so a
 Tracked one is a disposable reference copy; Untracked and Ignored are never
 touched.
 
-Patterns match case-insensitively against the directory relative to base_dir,
-as a substring or a glob, so `sync ecc` selects the directory ECC. With no
-pattern, every Tracked repository is synced.
+Patterns name directories relative to base_dir, and are matched the way find
+matches: exactly first, case-insensitively, falling back to substring and glob
+when nothing matches exactly. So `sync ccloop` syncs ccloop and not
+ccloop-extra, `sync loop` still pulls everything under loop/, and `sync ecc`
+still selects the directory ECC. A fallback is announced on stdout. -f skips
+the exact stage. With no pattern, every Tracked repository is synced.
 
 A one-line drift note comes first whenever the Registry and the disk disagree:
 repositories on disk in no class, and entries with nothing on disk. sync never
@@ -1054,18 +1118,32 @@ findable; Ignored never is.
 Every hit is checked on disk before it is printed, so a stale Registry can
 only ever cost an answer, never hand back a path to something absent.
 
-The query matches case-insensitively, as a substring or a glob. Hits are
-ranked: an exact directory name first, then a prefix of one, then a substring
-of one, then a match elsewhere in the path, then a glob. `find '*'` lists
-everything findable.
+The query names a directory, and is matched exactly: the whole identity, or
+its trailing segments. `ccloop` and `loop/ccloop` both name `loop/ccloop`;
+`oop` and `loop` name nothing. Case is ignored unless --case-sensitive.
+
+An exact hit wins outright - nothing merely similar is printed beside it. When
+nothing matches exactly, find falls back to the looser question (substring of
+the directory name, then of the path, then a glob anchored on the whole
+identity) and says so on stderr. `find '*'` reaches everything findable that
+way, since no directory is named `*`.
+
+-f skips the exact stage entirely, which is the behaviour of every earlier
+version. Under -f the result is never reported as exact, even when the query
+happens to name a repository.
 
 stdout  absolute paths, one per line, and nothing else
         with --json, one object:
-        {query, count, matches: [{name, path, synced, remote}]}
-stderr  one line when more than one repository matched; silent under --json
+        {query, exact, count, matches: [{name, path, synced, remote}]}
+stderr  one line when the search fell back, one when more than one repository
+        matched; both silent under --json
 exit    0 at least one hit
         1 no hit
         2 unusable Registry, or an empty query
+
+`exact` is false whenever the paths came from the fallback or from -f. An
+agent that needs to be sure it was handed the repository it named, rather than
+one that merely resembles it, reads that field.
 
 `synced` is true when sync pulls over that checkout: treat it as a disposable
 reference copy and keep no work there. It says what the consequence is, which
@@ -1131,6 +1209,15 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
                         help="registry path (default: $SOURCEGET_CONFIG, "
                              "else ~/.sourceget/repos.json)")
 
+    # find and sync ask the same question of the same function, so they take
+    # the same two answers to it.
+    matching = argparse.ArgumentParser(add_help=False)
+    matching.add_argument("-f", "--fuzzy", action="store_true",
+                          help="skip the exact stage: match as substring or "
+                               "glob, as before")
+    matching.add_argument("--case-sensitive", action="store_true",
+                          help="match the query literally (default: ignore case)")
+
     parser = argparse.ArgumentParser(
         prog="sourceget",
         description=DESCRIPTION,
@@ -1141,7 +1228,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
 
     sync = sub.add_parser(
         "sync",
-        parents=[common],
+        parents=[common, matching],
         help="clone or update every Tracked repository",
         description=SYNC_DESCRIPTION,
         formatter_class=HelpFormatter,
@@ -1149,7 +1236,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
     sync.add_argument(
         "patterns",
         nargs="*",
-        help="only sync entries whose directory matches (substring or glob)",
+        help="only sync entries whose directory matches, exactly if any does",
     )
     sync.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS,
                       help=f"repositories to sync in parallel "
@@ -1171,13 +1258,14 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
 
     find = sub.add_parser(
         "find",
-        parents=[common],
+        parents=[common, matching],
         help="print where a project lives",
         description=FIND_DESCRIPTION,
         formatter_class=HelpFormatter,
     )
     find.add_argument("query", metavar="<query>",
-                      help="substring or glob, matched case-insensitively")
+                      help="a directory name, matched exactly and "
+                           "case-insensitively")
     find.add_argument("--json", action="store_true",
                       help="print one JSON object instead of bare paths")
 
@@ -1289,11 +1377,15 @@ def cmd_find(args: argparse.Namespace) -> int:
     if not args.query:
         die("empty query: nothing to look for")
     registry = load_registry(resolve_config_path(args.config))
-    matches = find_repos(registry, args.query)
+    matches, exact = find_repos(registry, args.query, fuzzy=args.fuzzy,
+                                case_sensitive=args.case_sensitive)
 
     if args.json:
         print(json.dumps({
             "query": args.query,
+            # --json is silent on stderr by design, so the fallback has to be
+            # visible inside the object or an agent cannot see it at all.
+            "exact": exact,
             "count": len(matches),
             "matches": [
                 {
@@ -1309,9 +1401,14 @@ def cmd_find(args: argparse.Namespace) -> int:
 
     for match_ in matches:
         print(match_.path)
+    # stdout stays paths and nothing else: everything printed there is
+    # consumed as one.
+    if matches and not exact and not args.fuzzy:
+        # Falling back silently would leave the default mode fuzzy in disguise.
+        # This line is what separates "this is it" from "this is like it".
+        print(f"no exact match for {args.query!r}, fell back to fuzzy",
+              file=sys.stderr)
     if len(matches) > 1:
-        # stdout stays paths and nothing else: everything printed there is
-        # consumed as one.
         print(f"{len(matches)} matches for {args.query!r}, showing all",
               file=sys.stderr)
     return 0 if matches else 1
@@ -1332,7 +1429,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         Repo(index=i, dir=key, remote=url)
         for i, (key, url) in enumerate(registry.tracked.items())
     ]
-    repos = select(repos, args.patterns)
+    repos, exact = select(repos, args.patterns, fuzzy=args.fuzzy,
+                          case_sensitive=args.case_sensitive)
     if not repos:
         die("no repository matched the given patterns")
 
@@ -1346,6 +1444,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
     mode = ", dry-run" if args.dry_run else ""
     print(f"=== Syncing {len(repos)} repos into {base_dir} "
           f"(jobs={args.jobs}{mode}) ===")
+    if not exact and not args.fuzzy:
+        # Same reason as find's: a fallback that says nothing is a fuzzy
+        # default wearing an exact one's name. Here it goes to stdout, with
+        # the rest of the progress report.
+        print(f"no repository matched {' '.join(args.patterns)!r} exactly, "
+              f"fell back to fuzzy")
     report_drift(find_drift(registry, walk_repositories(base_dir)))
 
     fill_blank_remotes(repos, registry, config_path, opts,

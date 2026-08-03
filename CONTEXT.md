@@ -54,18 +54,34 @@ _Avoid_: excluded, skipped
 Never synced, never findable. Scratch and temporary checkouts that must not
 appear in any result.
 
+### Operations
+
+**Lookup**:
+Resolving a name to absolute paths of Repositories. Answers only from the
+Registry, and only for paths that exist on disk — an absolute path to something
+that is not there is worse than no answer at all.
+_Avoid_: search, query
+
+**Exact Match**:
+A name that is a Repository's identity, or its trailing segments. `ccloop` and
+`loop/ccloop` are both Exact Matches for `loop/ccloop`; `oop` and `loop` are
+neither. What a Lookup asks first, and the only kind that can win outright: an
+Exact Match suppresses everything merely similar.
+
+**Fuzzy Match**:
+A name that appears somewhere in a Repository's identity, or a glob over the
+whole of it. The looser question, and never mixed into the same answer as an
+Exact Match.
+
+**Fallback**:
+A Lookup that found no Exact Match answering with Fuzzy Matches instead. Always
+announced, because an unannounced one makes every Lookup fuzzy while calling
+itself exact — the same confident wrong answer a stale Registry gives.
+
 **Registry Order**:
 Alphabetical, ignoring case, in all three classes. A property of the tool
 rather than of whoever last edited the file: it is imposed both when the
 Registry is read and when it is written.
-
-### Operations
-
-**Lookup**:
-Resolving a fuzzy name to absolute paths of Repositories. Answers only from the
-Registry, and only for paths that exist on disk — an absolute path to something
-that is not there is worse than no answer at all.
-_Avoid_: search, query
 
 **Drift**:
 Disagreement between the Registry and the disk. Always reported, never repaired

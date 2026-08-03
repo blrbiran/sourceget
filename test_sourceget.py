@@ -400,17 +400,69 @@ def test_unparseable_output_leaves_the_registry_untouched(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("query, identity", [
+    ("ccloop", "ccloop"),          # the whole identity
+    ("ccloop", "loop/ccloop"),     # the last segment
+    ("loop/ccloop", "loop/ccloop"),  # what find --json reports as `name`
+])
+def test_exact_matches_an_identity_or_its_last_segments(query, identity):
+    """`loop/ccloop` is the project ccloop, so its last segment has to answer.
+    The whole identity has to answer too: that string is what find --json
+    prints as `name`, and a name the tool emits must be a name it accepts."""
+    assert sourceget.match(query, identity)
+
+
+@pytest.mark.parametrize("query, identity", [
+    ("oop", "loop/ccloop"),      # a suffix, but not a segment
+    ("loop", "loop/ccloop"),     # a leading segment, not a trailing one
+    ("cc", "loop/ccloop"),       # a prefix of the last segment
+    ("ccloop-extra", "ccloop"),  # the other direction
+    ("cc*", "loop/ccloop"),      # a glob is a fuzzy query, not an exact one
+])
+def test_exact_stops_at_a_segment_boundary(query, identity):
+    """Exact means the directory name, whole. Everything looser is what the
+    fuzzy stage is for, and reaching it should be a visible event."""
+    assert not sourceget.match(query, identity)
+    assert sourceget.rank(query, identity) is None
+
+
+@pytest.mark.parametrize("query, identity", [
     ("ecc", "ECC"),
     ("ECC", "ecc"),
-    ("Loop/CC", "loop/ccloop"),
-    ("sk*", "SKILLS"),
-    ("*CC*", "loop/ccloop"),
+    ("Loop/CCloop", "loop/ccloop"),
 ])
-def test_matching_ignores_case(query, identity):
+def test_exact_ignores_case_by_default(query, identity):
     """Eight directories in this tree carry capitals and an agent will type
     them lowercase. Before this, `sync ecc` matched nothing while ECC existed
     on disk — an inconsistency an agent cannot debug."""
     assert sourceget.match(query, identity)
+
+
+def test_case_sensitive_makes_the_match_literal():
+    """The one flag that says "I mean these bytes". Two checkouts differing
+    only in case are the case it exists for."""
+    assert not sourceget.match("ecc", "ECC", case_sensitive=True)
+    assert sourceget.match("ECC", "ECC", case_sensitive=True)
+    assert not sourceget.match("ecc", "ECC", fuzzy=True, case_sensitive=True)
+    assert sourceget.match("EC", "ECC", fuzzy=True, case_sensitive=True)
+
+
+def test_the_whole_identity_outranks_a_segment_suffix():
+    """Asking for `loop/ccloop` when both it and `x/loop/ccloop` exist is a
+    query that named one of them exactly; that one goes first."""
+    identities = ["x/loop/ccloop", "loop/ccloop"]
+    assert sorted(identities, key=lambda i: sourceget.rank("loop/ccloop", i)) == [
+        "loop/ccloop", "x/loop/ccloop"]
+    assert sourceget.RANK_IDENTITY < sourceget.RANK_SEGMENT
+
+
+@pytest.mark.parametrize("query, identity", [
+    ("ecc", "ECC"),
+    ("Loop/CC", "loop/ccloop"),
+    ("sk*", "SKILLS"),
+    ("*CC*", "loop/ccloop"),
+])
+def test_fuzzy_matching_ignores_case(query, identity):
+    assert sourceget.match(query, identity, fuzzy=True)
 
 
 @pytest.mark.parametrize("query, identity", [
@@ -418,9 +470,9 @@ def test_matching_ignores_case(query, identity):
     ("ccloop/", "loop/ccloop"),
     ("cc*", "loop/ccloop"),  # glob anchors on the whole identity, as sync always did
 ])
-def test_what_does_not_match(query, identity):
-    assert not sourceget.match(query, identity)
-    assert sourceget.rank(query, identity) is None
+def test_what_does_not_match_even_fuzzily(query, identity):
+    assert not sourceget.match(query, identity, fuzzy=True)
+    assert sourceget.rank(query, identity, fuzzy=True) is None
 
 
 @pytest.mark.parametrize("query, identity, level", [
@@ -434,20 +486,22 @@ def test_the_basename_outranks_the_path(query, identity, level):
     """An agent asking for "ccloop" wants the project called ccloop, not the
     unrelated one that merely lives under a directory of that name. A glob
     ranks last: it is the deliberate query, so it needs no help winning."""
-    assert sourceget.rank(query, identity)[0] == level
+    assert sourceget.rank(query, identity, fuzzy=True)[0] == level
 
 
 def test_a_nested_identity_ranks_on_its_last_segment(tmp_path):
     """loop/ccloop is the project ccloop; the leading segment is where it
     happens to sit."""
-    assert sourceget.rank("ccloop", "loop/ccloop")[0] == sourceget.RANK_EXACT
+    assert sourceget.rank("ccloop", "loop/ccloop",
+                          fuzzy=True)[0] == sourceget.RANK_EXACT
 
 
 def test_ranking_order_is_the_documented_one():
     """A literal query cannot reach the glob level, so the four literal levels
     are ordered here and the glob level is pinned by the constants below."""
     identities = ["z/ccloop", "my-ccloop", "ccloop-extra", "ccloop-tools/notes"]
-    ordered = sorted(identities, key=lambda i: sourceget.rank("ccloop", i))
+    ordered = sorted(identities,
+                     key=lambda i: sourceget.rank("ccloop", i, fuzzy=True))
     assert ordered == ["z/ccloop", "ccloop-extra", "my-ccloop",
                        "ccloop-tools/notes"]
     assert (sourceget.RANK_EXACT < sourceget.RANK_PREFIX
@@ -459,19 +513,26 @@ def test_ties_are_alphabetical():
     """Two projects of the same name under different parents have no reason to
     prefer one; a stable order beats dictionary order."""
     identities = ["z/ccloop", "a/ccloop", "m/ccloop"]
-    assert sorted(identities, key=lambda i: sourceget.rank("ccloop", i)) == [
+    assert sorted(identities,
+                  key=lambda i: sourceget.rank("ccloop", i, fuzzy=True)) == [
         "a/ccloop", "m/ccloop", "z/ccloop"
     ]
 
 
-def test_match_and_rank_cannot_drift():
+@pytest.mark.parametrize("fuzzy", [False, True])
+@pytest.mark.parametrize("case_sensitive", [False, True])
+def test_match_and_rank_cannot_drift(fuzzy, case_sensitive):
     """find ranks and sync only filters, but both ask the same question. One
-    implementation is the point — two would diverge the way they already had."""
+    implementation is the point — two would diverge the way they already had.
+    Adding two modes doubles the ways they could, so both are pinned here."""
     identities = ["ccloop", "loop/ccloop", "ECC", "unrelated", "cc?oop"]
-    for query in ["ccloop", "ECC", "cc*", "*cc*", "", "nope"]:
+    for query in ["ccloop", "ECC", "cc*", "*cc*", "", "nope", "loop/ccloop"]:
         for identity in identities:
-            assert sourceget.match(query, identity) == (
-                sourceget.rank(query, identity) is not None
+            assert sourceget.match(
+                query, identity, fuzzy=fuzzy, case_sensitive=case_sensitive
+            ) == (
+                sourceget.rank(query, identity, fuzzy=fuzzy,
+                               case_sensitive=case_sensitive) is not None
             ), (query, identity)
 
 
@@ -479,13 +540,32 @@ def test_sync_selection_is_case_insensitive():
     """The behavioural half of the rename: `sync ecc` starts matching ECC."""
     repos = [sourceget.Repo(index=0, dir="ECC", remote=""),
              sourceget.Repo(index=1, dir="other", remote="")]
-    assert [r.dir for r in sourceget.select(repos, ["ecc"])] == ["ECC"]
+    assert [r.dir for r in sourceget.select(repos, ["ecc"])[0]] == ["ECC"]
 
 
 def test_sync_with_no_pattern_selects_everything():
     repos = [sourceget.Repo(index=0, dir="a", remote=""),
              sourceget.Repo(index=1, dir="b", remote="")]
-    assert sourceget.select(repos, []) == repos
+    assert sourceget.select(repos, [])[0] == repos
+
+
+def test_sync_selects_exactly_before_falling_back():
+    """`sync ccloop` with both ccloop and ccloop-extra present used to pull
+    both. Naming one repository should sync that one."""
+    repos = [sourceget.Repo(index=0, dir="ccloop", remote=""),
+             sourceget.Repo(index=1, dir="ccloop-extra", remote="")]
+    chosen, exact = sourceget.select(repos, ["ccloop"])
+    assert ([r.dir for r in chosen], exact) == (["ccloop"], True)
+
+
+def test_sync_still_selects_a_whole_subtree_by_falling_back():
+    """`sync loop` matches no repository exactly, so it falls back — which is
+    what keeps the habit of pulling everything under loop/ working."""
+    repos = [sourceget.Repo(index=0, dir="loop/a", remote=""),
+             sourceget.Repo(index=1, dir="loop/b", remote=""),
+             sourceget.Repo(index=2, dir="other", remote="")]
+    chosen, exact = sourceget.select(repos, ["loop"])
+    assert ([r.dir for r in chosen], exact) == (["loop/a", "loop/b"], False)
 
 
 # --------------------------------------------------------------------------
@@ -599,7 +679,7 @@ def test_stdout_carries_nothing_but_paths(tmp_path, capsys):
     """Everything on stdout is consumed as a path. A count, a header or a
     "did you mean" line there would be read as one."""
     config = registry_on_disk(tmp_path, tracked=["ccloop", "ccloop-extra"])
-    code, out, err = find(capsys, config, "ccloop")
+    code, out, err = find(capsys, config, "-f", "ccloop")
     assert code == 0
     assert all(Path(line).is_dir() for line in out)
     assert err.strip() == "2 matches for 'ccloop', showing all"
@@ -644,9 +724,70 @@ def test_nothing_found_exits_1(tmp_path, capsys):
 def test_hits_come_back_ranked(tmp_path, capsys):
     config = registry_on_disk(tmp_path, tracked=[
         "ccloop-tools/notes", "my-ccloop", "ccloop-extra", "z/ccloop"])
-    code, out, _ = find(capsys, config, "ccloop")
+    code, out, _ = find(capsys, config, "-f", "ccloop")
     assert [Path(p).name for p in out] == [
         "ccloop", "ccloop-extra", "my-ccloop", "notes"]
+
+
+def test_an_exact_hit_suppresses_the_merely_similar(tmp_path, capsys):
+    """The point of the whole change. `find ccloop` used to hand back
+    ccloop-extra and my-ccloop alongside the answer, and an agent taking the
+    first line got lucky rather than got it right."""
+    config = registry_on_disk(tmp_path, tracked=[
+        "ccloop", "ccloop-extra", "my-ccloop", "ccloop-tools/notes"])
+    code, out, err = find(capsys, config, "ccloop")
+    assert (code, [Path(p).name for p in out]) == (0, ["ccloop"])
+    assert err == ""
+
+
+def test_no_exact_hit_falls_back_and_says_so(tmp_path, capsys):
+    """Falling back silently would make the default mode fuzzy in disguise.
+    The note is what lets a reader tell "this is it" from "this is like it"."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop-extra"])
+    code, out, err = find(capsys, config, "ccloop")
+    assert (code, [Path(p).name for p in out]) == (0, ["ccloop-extra"])
+    assert "fell back to fuzzy" in err
+
+
+def test_a_query_matching_nothing_at_all_says_nothing(tmp_path, capsys):
+    """No hit is not a fallback. exit 1 with a clean stderr keeps
+    `sourceget find X || handle-not-found` readable."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"])
+    assert find(capsys, config, "nonsense") == (1, [], "")
+
+
+def test_star_still_lists_everything_through_the_fallback(tmp_path, capsys):
+    """`find '*'` is a documented contract for agents. No directory is named
+    `*`, so it survives as a fallback rather than as a special case."""
+    config = registry_on_disk(tmp_path, tracked=["a"], untracked=["b"])
+    code, out, err = find(capsys, config, "*")
+    assert (code, sorted(Path(p).name for p in out)) == (0, ["a", "b"])
+    assert "fell back to fuzzy" in err
+
+
+def test_json_reports_whether_the_hit_was_exact(tmp_path, capsys):
+    """--json is silent on stderr by design, so the fallback has to be visible
+    inside the object or an agent cannot see it at all."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop", "ccloop-extra"])
+    exact = json.loads("\n".join(find(capsys, config, "ccloop", "--json")[1]))
+    assert (exact["exact"], exact["count"]) == (True, 1)
+    loose = json.loads("\n".join(find(capsys, config, "cclo", "--json")[1]))
+    assert (loose["exact"], loose["count"]) == (False, 2)
+
+
+def test_fuzzy_never_claims_to_be_exact(tmp_path, capsys):
+    """Under -f the exact stage never runs, so no result set is the exact one
+    even when a query happens to name a repository."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"])
+    payload = json.loads("\n".join(find(capsys, config, "-f", "ccloop", "--json")[1]))
+    assert (payload["exact"], payload["count"]) == (False, 1)
+
+
+def test_case_sensitive_can_miss_what_the_default_finds(tmp_path, capsys):
+    config = registry_on_disk(tmp_path, tracked=["ECC"])
+    assert find(capsys, config, "ecc")[0] == 0
+    assert find(capsys, config, "--case-sensitive", "ecc")[0] == 1
+    assert find(capsys, config, "--case-sensitive", "ECC")[0] == 0
 
 
 def test_an_empty_query_is_refused(tmp_path, capsys):
