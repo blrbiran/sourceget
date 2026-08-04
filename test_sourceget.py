@@ -555,8 +555,9 @@ def test_sync_selects_exactly_before_falling_back():
     both. Naming one repository should sync that one."""
     repos = [sourceget.Repo(index=0, dir="ccloop", remote=""),
              sourceget.Repo(index=1, dir="ccloop-extra", remote="")]
-    chosen, exact = sourceget.select(repos, ["ccloop"])
-    assert ([r.dir for r in chosen], exact) == (["ccloop"], True)
+    chosen, unmatched, fell_back = sourceget.select(repos, ["ccloop"])
+    assert ([r.dir for r in chosen], unmatched, fell_back) == (
+        ["ccloop"], [], [])
 
 
 def test_sync_still_selects_a_whole_subtree_by_falling_back():
@@ -565,8 +566,9 @@ def test_sync_still_selects_a_whole_subtree_by_falling_back():
     repos = [sourceget.Repo(index=0, dir="loop/a", remote=""),
              sourceget.Repo(index=1, dir="loop/b", remote=""),
              sourceget.Repo(index=2, dir="other", remote="")]
-    chosen, exact = sourceget.select(repos, ["loop"])
-    assert ([r.dir for r in chosen], exact) == (["loop/a", "loop/b"], False)
+    chosen, unmatched, fell_back = sourceget.select(repos, ["loop"])
+    assert ([r.dir for r in chosen], unmatched, fell_back) == (
+        ["loop/a", "loop/b"], [], ["loop"])
 
 
 # --------------------------------------------------------------------------
@@ -807,7 +809,7 @@ def test_json_reports_the_consequence_not_the_class(tmp_path, capsys):
     code, out, err = find(capsys, config, "*", "--json")
     payload = json.loads("\n".join(out))
     assert code == 0
-    assert payload["query"] == "*"
+    assert payload["query"] == ["*"]
     assert payload["count"] == 2
     assert {m["name"]: m["synced"] for m in payload["matches"]} == {
         "theirs": True, "mine": False}
@@ -1220,3 +1222,86 @@ def test_the_region_is_gone_once_nothing_is_running():
     live.finish("a")
     live.clear()
     assert stream.getvalue().endswith("\r\x1b[2K")
+
+
+# --------------------------------------------------------------------------
+# several queries at once
+# --------------------------------------------------------------------------
+
+
+def test_each_query_falls_back_on_its_own(tmp_path, capsys):
+    """Asking for two repositories is two questions that happen to share a
+    command line. Resolved together, one exact hit answers for all of them and
+    the queries that needed the fallback vanish from the result without a
+    word - which is exactly what `sync ccloop widget` used to do."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop", "widget-extra"])
+    code, out, err = find(capsys, config, "ccloop", "widget")
+    assert code == 0
+    assert sorted(Path(p).name for p in out) == ["ccloop", "widget-extra"]
+    assert "no exact match for 'widget'" in err
+    assert "no exact match for 'ccloop'" not in err
+
+
+def test_one_query_matching_nothing_fails_the_whole_find(tmp_path, capsys):
+    """Two paths handed back for three questions and reported as success is
+    how a caller ends up acting on a repository it never asked about while the
+    one it needed is quietly missing."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"])
+    code, out, err = find(capsys, config, "ccloop", "nonsense")
+    assert code == 1
+    assert [Path(p).name for p in out] == ["ccloop"]  # the hit is still given
+    assert "no match for 'nonsense'" in err
+
+
+def test_a_repository_named_twice_is_printed_once(tmp_path, capsys):
+    """stdout is consumed as a list of paths, so a repeat is a second unit of
+    work for whatever reads it."""
+    config = registry_on_disk(tmp_path, tracked=["loop/ccloop"])
+    code, out, _ = find(capsys, config, "ccloop", "loop/ccloop")
+    assert (code, len(out)) == (0, 1)
+
+
+def test_json_credits_each_hit_to_the_query_that_found_it(tmp_path, capsys):
+    """One overall `exact` cannot say which of several queries was answered
+    loosely, and --json is silent on stderr, so an agent would be left unable
+    to tell the repository it named from one that merely resembles it."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop", "widget-extra"])
+    code, out, _ = find(capsys, config, "ccloop", "widget", "absent", "--json")
+    payload = json.loads("\n".join(out))
+    assert code == 1  # `absent` went unanswered
+    assert payload["query"] == ["ccloop", "widget", "absent"]
+    assert payload["exact"] is False
+    assert payload["unmatched"] == ["absent"]
+    assert {m["query"]: m["exact"] for m in payload["matches"]} == {
+        "ccloop": True, "widget": False}
+
+
+def test_json_stays_exact_only_when_every_query_was(tmp_path, capsys):
+    config = registry_on_disk(tmp_path, tracked=["a", "b"])
+    code, out, _ = find(capsys, config, "a", "b", "--json")
+    payload = json.loads("\n".join(out))
+    assert (code, payload["exact"], payload["unmatched"]) == (0, True, [])
+
+
+def test_sync_refuses_before_touching_anything_when_a_pattern_misses(
+        tmp_path, capsys):
+    """It used to sync the patterns that did match and say nothing about the
+    rest, so a typo in one of five was invisible. Being asked to sync
+    something that is not there is a broken command line, not a partial job -
+    and saying so has to happen before the first clone, not after."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"], as_repos=True)
+    exits(["sync", "ccloop", "nonsense", "-c", str(config)], 2)
+    captured = capsys.readouterr()
+    assert "nonsense" in captured.err
+    assert "Syncing" not in captured.out  # it never started
+
+
+def test_sync_falls_back_per_pattern():
+    """`sync ccloop loop` has to sync ccloop exactly and still pull all of
+    loop/. One pattern naming a repository cannot cancel another's fallback."""
+    repos = [sourceget.Repo(index=0, dir="ccloop", remote=""),
+             sourceget.Repo(index=1, dir="loop/a", remote=""),
+             sourceget.Repo(index=2, dir="loop/b", remote="")]
+    chosen, unmatched, fell_back = sourceget.select(repos, ["ccloop", "loop"])
+    assert [r.dir for r in chosen] == ["ccloop", "loop/a", "loop/b"]
+    assert (unmatched, fell_back) == ([], ["loop"])

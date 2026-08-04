@@ -76,7 +76,10 @@ Exact Match.
 **Fallback**:
 A Lookup that found no Exact Match answering with Fuzzy Matches instead. Always
 announced, because an unannounced one makes every Lookup fuzzy while calling
-itself exact — the same confident wrong answer a stale Registry gives.
+itself exact — the same confident wrong answer a stale Registry gives. A
+property of one name, not of a whole request: several names asked at once are
+several questions, and one of them naming a Repository says nothing about
+whether another does.
 
 **Registry Order**:
 Alphabetical, ignoring case, in all three classes. A property of the tool

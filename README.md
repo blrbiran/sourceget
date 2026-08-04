@@ -115,9 +115,12 @@ submodules. Missing ones are cloned.
 
 Patterns name directories relative to `base_dir` and match the way `find`
 matches — exactly first, case-insensitively, falling back to substring and
-glob. `sync ccloop` syncs `ccloop` and not `ccloop-extra`; `sync loop` still
-pulls everything under `loop/`; `sync ecc` still selects a directory named
-`ECC`. With no pattern, everything Tracked is synced.
+glob, **each pattern on its own**. `sync ccloop` syncs `ccloop` and not
+`ccloop-extra`; `sync loop` still pulls everything under `loop/`; `sync ecc`
+still selects a directory named `ECC`; `sync ccloop loop` does both. A pattern
+matching nothing stops the run with exit `2` before anything is touched,
+rather than being dropped because another pattern happened to match. With no
+pattern, everything Tracked is synced.
 
 | | |
 |---|---|
@@ -176,6 +179,23 @@ substring of one, then a match elsewhere in the path, then a glob anchored on
 the whole identity. Ties are alphabetical. `find '*'` reaches everything
 findable through the fallback, since no directory is named `*`.
 
+Several queries can be given at once, and **each is resolved on its own** —
+one of them naming a repository says nothing about whether another does, so an
+exact hit never cancels the fallback the others needed:
+
+```console
+$ sourceget find ccloop ripg nonsense
+/Users/you/code/loop/ccloop
+/Users/you/code/tools/ripgrep
+no exact match for 'ripg', fell back to fuzzy
+no match for 'nonsense'
+```
+
+A repository named by two queries is printed once. **Every query has to be
+answered**: that command exits `1`, because handing back two paths for three
+questions and calling it success is how a caller acts on a repository it never
+asked about while the one it needed is missing.
+
 | | |
 |---|---|
 | `-f`, `--fuzzy` | skip the exact stage; the behaviour of every earlier version |
@@ -222,8 +242,8 @@ stdout and stderr carries what.
 
 | Code | Meaning |
 |---|---|
-| `0` | success — synced, found, or nothing left unclassified |
-| `1` | `find`: no hit. `scan`: something is still unclassified. `sync`: at least one repository failed. |
+| `0` | success — synced, every query answered, or nothing left unclassified |
+| `1` | `find`: at least one query matched nothing. `scan`: something is still unclassified. `sync`: at least one repository failed. |
 | `2` | unusable input: a missing or malformed Registry, an empty query, a pattern matching nothing, or a command line that cannot be parsed |
 | `130` | interrupted; `scan` wrote nothing |
 
@@ -294,23 +314,33 @@ the disk, and swaps the file in atomically.
 
 Both machine-readable modes are non-interactive and never touch stdin.
 
-**`sourceget find <query> --json`** — exit `0` on a hit, `1` on none:
+**`sourceget find <query> ... --json`** — exit `0` when every query was
+answered, `1` when any matched nothing:
 
 ```json
 {
-  "query": "ripgrep",
+  "query": ["ripgrep"],
   "exact": true,
   "count": 1,
+  "unmatched": [],
   "matches": [
     {
       "name": "tools/ripgrep",
       "path": "/Users/you/code/tools/ripgrep",
       "synced": true,
-      "remote": "git@github.com:BurntSushi/ripgrep.git"
+      "remote": "git@github.com:BurntSushi/ripgrep.git",
+      "query": "ripgrep",
+      "exact": true
     }
   ]
 }
 ```
+
+`query` is always a list, and every hit says which query found it. Top-level
+`exact` means *every* query was answered exactly; the per-hit `exact` is the
+one to read when several were asked, since one flag cannot describe several
+answers. `unmatched` lists the queries that found nothing — the same thing the
+exit code reports, itemised.
 
 `synced: true` means `sync` pulls over that checkout: treat it as a disposable
 reference copy and keep no work there. It reports the consequence rather than
@@ -338,9 +368,9 @@ or `ignored` it is a dead entry.
 
 Rules of thumb:
 
-- `find` prints **only** paths on stdout. The fallback note and the "N matches"
-  note go to stderr, and are silenced entirely under `--json` — read `exact`
-  instead.
+- `find` prints **only** paths on stdout. The fallback note, the "no match"
+  note and the "N matches" note go to stderr, and are silenced entirely under
+  `--json` — read `exact` and `unmatched` instead.
 - Do not run plain `scan` from an agent — it asks questions. Use `--json`.
 - `sourceget find X || handle-not-found` is safe: exit `1` is a real answer,
   exit `2` is a broken setup.

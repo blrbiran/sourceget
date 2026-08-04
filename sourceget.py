@@ -533,6 +533,8 @@ class Match:
     synced: bool
     remote: str
     key: tuple[int, str]  # from rank(), used to order the hits
+    query: str = ""  # which query found it; several may be asked at once
+    exact: bool = False  # whether that query was answered without falling back
 
 
 def collect(registry: Registry, query: str, *, fuzzy: bool,
@@ -584,23 +586,83 @@ def find_repos(registry: Registry, query: str, *, fuzzy: bool = False,
                    case_sensitive=case_sensitive), False
 
 
+def find_all(registry: Registry, queries: list[str], *, fuzzy: bool = False,
+             case_sensitive: bool = False
+             ) -> tuple[list[Match], list[str], list[str]]:
+    """Several queries at once: the hits, what matched nothing, what fell back.
+
+    Each query is resolved on its own. Asking for three repositories is three
+    questions that happen to share a command line, and one of them naming a
+    repository says nothing about whether another does - resolving them
+    together would let one exact hit suppress the fallback the others needed,
+    and drop them from the answer without a word.
+
+    A repository named by two queries is printed once, credited to the query
+    that found it best: an exact answer outranks a fallback, then the rank
+    within the stage, then the earlier query. The stage has to be compared
+    first because rank levels are numbered per stage and mean nothing across
+    the two.
+    """
+    owner: dict[str, tuple[tuple, Match]] = {}
+    unmatched: list[str] = []
+    fell_back: list[str] = []
+    for order, query in enumerate(queries):
+        matches, exact = find_repos(registry, query, fuzzy=fuzzy,
+                                    case_sensitive=case_sensitive)
+        if not matches:
+            unmatched.append(query)
+            continue
+        if not exact and not fuzzy:
+            fell_back.append(query)
+        for hit in matches:
+            hit.query, hit.exact = query, exact
+            claim = (0 if exact else 1, hit.key, order)
+            if hit.name not in owner or claim < owner[hit.name][0]:
+                owner[hit.name] = (claim, hit)
+    # Grouped by the order the queries were written, best first within a
+    # group: the caller asked in an order, and reading the answer back
+    # against the question is easier than reading it against a global rank.
+    ranked = sorted(owner.values(), key=lambda pair: (pair[0][2], pair[0][1]))
+    return [hit for _, hit in ranked], unmatched, fell_back
+
+
 def select(repos: list[Repo], patterns: list[str], *, fuzzy: bool = False,
-           case_sensitive: bool = False) -> tuple[list[Repo], bool]:
-    """The repositories a sync should touch, and whether the patterns were
-    exact. Same two stages as find, so one rule covers both commands: `sync
-    ccloop` syncs ccloop, and `sync loop` still pulls all of loop/ because no
-    repository is named `loop` and the fallback catches it."""
+           case_sensitive: bool = False
+           ) -> tuple[list[Repo], list[str], list[str]]:
+    """The repositories a sync should touch, what matched nothing, and what
+    fell back.
+
+    Same two stages as find, resolved the same way - per pattern - so one rule
+    covers both commands: `sync ccloop` syncs ccloop, and `sync loop` still
+    pulls all of loop/ because no repository is named `loop` and the fallback
+    catches it. Resolving the patterns together instead used to let one exact
+    hit answer for all of them, so `sync ccloop nonsense` synced ccloop and
+    said nothing at all about nonsense.
+
+    Registry order is kept: the report reads in the same order however the
+    patterns were typed.
+    """
     if not patterns:
-        return repos, True
-    if not fuzzy:
-        exact = [r for r in repos
-                 if any(match(pat, r.dir, case_sensitive=case_sensitive)
-                        for pat in patterns)]
-        if exact:
-            return exact, True
-    return [r for r in repos
-            if any(match(pat, r.dir, fuzzy=True, case_sensitive=case_sensitive)
-                   for pat in patterns)], False
+        return repos, [], []
+    chosen: set[str] = set()
+    unmatched: list[str] = []
+    fell_back: list[str] = []
+    for pattern in patterns:
+        hits = []
+        if not fuzzy:
+            hits = [r for r in repos
+                    if match(pattern, r.dir, case_sensitive=case_sensitive)]
+        if not hits:
+            hits = [r for r in repos
+                    if match(pattern, r.dir, fuzzy=True,
+                             case_sensitive=case_sensitive)]
+            if hits and not fuzzy:
+                fell_back.append(pattern)
+        if not hits:
+            unmatched.append(pattern)
+            continue
+        chosen.update(r.dir for r in hits)
+    return [r for r in repos if r.dir in chosen], unmatched, fell_back
 
 
 def jstr(value: str) -> str:
@@ -1207,8 +1269,11 @@ Patterns name directories relative to base_dir, and are matched the way find
 matches: exactly first, case-insensitively, falling back to substring and glob
 when nothing matches exactly. So `sync ccloop` syncs ccloop and not
 ccloop-extra, `sync loop` still pulls everything under loop/, and `sync ecc`
-still selects the directory ECC. A fallback is announced on stdout. -f skips
-the exact stage. With no pattern, every Tracked repository is synced.
+still selects the directory ECC. Each pattern is resolved on its own, so one
+of them naming a repository cannot cancel another's fallback, and a pattern
+matching nothing stops the run before anything is touched rather than being
+dropped in silence. A fallback is announced on stdout. -f skips the exact
+stage. With no pattern, every Tracked repository is synced.
 
 A one-line drift note comes first whenever the Registry and the disk disagree:
 repositories on disk in no class, and entries with nothing on disk. sync never
@@ -1255,18 +1320,28 @@ way, since no directory is named `*`.
 version. Under -f the result is never reported as exact, even when the query
 happens to name a repository.
 
+Several queries may be given, and each is resolved on its own: one of them
+naming a repository says nothing about whether another does, so one exact hit
+must not cancel the fallback the others needed. A repository named by two
+queries is printed once. Every query has to be answered - handing back two
+paths for three questions and calling it success is how a caller acts on a
+repository it never asked about while the one it needed is missing.
+
 stdout  absolute paths, one per line, and nothing else
         with --json, one object:
-        {query, exact, count, matches: [{name, path, synced, remote}]}
-stderr  one line when the search fell back, one when more than one repository
-        matched; both silent under --json
-exit    0 at least one hit
-        1 no hit
+        {query: [...], exact, count, unmatched: [...],
+         matches: [{name, path, synced, remote, query, exact}]}
+stderr  one line per query that fell back, one per query that matched nothing
+        when more than one was asked, one when more than one repository
+        matched; all silent under --json
+exit    0 every query answered
+        1 at least one query matched nothing
         2 unusable Registry, or an empty query
 
-`exact` is false whenever the paths came from the fallback or from -f. An
-agent that needs to be sure it was handed the repository it named, rather than
-one that merely resembles it, reads that field.
+`exact` is false whenever the paths came from the fallback or from -f, and on
+a hit it also says so per query, since one summary cannot describe several
+answers. An agent that needs to be sure it was handed the repository it named,
+rather than one that merely resembles it, reads that field.
 
 `synced` is true when sync pulls over that checkout: treat it as a disposable
 reference copy and keep no work there. It says what the consequence is, which
@@ -1386,9 +1461,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
         description=FIND_DESCRIPTION,
         formatter_class=HelpFormatter,
     )
-    find.add_argument("query", metavar="<query>",
+    find.add_argument("query", nargs="+", metavar="<query>",
                       help="a directory name, matched exactly and "
-                           "case-insensitively")
+                           "case-insensitively; several may be given, and "
+                           "each is resolved on its own")
     find.add_argument("--json", action="store_true",
                       help="print one JSON object instead of bare paths")
 
@@ -1497,11 +1573,16 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 
 def cmd_find(args: argparse.Namespace) -> int:
-    if not args.query:
-        die("empty query: nothing to look for")
+    for query in args.query:
+        if not query:
+            die("empty query: nothing to look for")
     registry = load_registry(resolve_config_path(args.config))
-    matches, exact = find_repos(registry, args.query, fuzzy=args.fuzzy,
-                                case_sensitive=args.case_sensitive)
+    matches, unmatched, fell_back = find_all(
+        registry, args.query, fuzzy=args.fuzzy,
+        case_sensitive=args.case_sensitive)
+    # Every query answered, and answered exactly. A query that matched nothing
+    # was not answered exactly either, so it counts against this too.
+    exact = not unmatched and all(m.exact for m in matches)
 
     if args.json:
         print(json.dumps({
@@ -1510,31 +1591,47 @@ def cmd_find(args: argparse.Namespace) -> int:
             # visible inside the object or an agent cannot see it at all.
             "exact": exact,
             "count": len(matches),
+            "unmatched": unmatched,
             "matches": [
                 {
                     "name": m.name,
                     "path": str(m.path),
                     "synced": m.synced,
                     "remote": m.remote,
+                    # Per hit as well as overall: with several queries the one
+                    # summary cannot say which of them was answered loosely.
+                    "query": m.query,
+                    "exact": m.exact,
                 }
                 for m in matches
             ],
         }, ensure_ascii=False, indent=2))
-        return 0 if matches else 1
+        return 0 if not unmatched else 1
 
     for match_ in matches:
         print(match_.path)
     # stdout stays paths and nothing else: everything printed there is
     # consumed as one.
-    if matches and not exact and not args.fuzzy:
+    for query in fell_back:
         # Falling back silently would leave the default mode fuzzy in disguise.
         # This line is what separates "this is it" from "this is like it".
-        print(f"no exact match for {args.query!r}, fell back to fuzzy",
+        print(f"no exact match for {query!r}, fell back to fuzzy",
               file=sys.stderr)
+    if len(args.query) > 1:
+        # Only worth saying when there were others: with one query the exit
+        # code has already said it, and a line here would put noise on the
+        # stderr of `sourceget find X || handle-not-found`. With several, the
+        # exit code cannot say which of them went unanswered.
+        for query in unmatched:
+            print(f"no match for {query!r}", file=sys.stderr)
     if len(matches) > 1:
-        print(f"{len(matches)} matches for {args.query!r}, showing all",
+        asked = ", ".join(repr(q) for q in args.query)
+        print(f"{len(matches)} matches for {asked}, showing all",
               file=sys.stderr)
-    return 0 if matches else 1
+    # Every query has to be answered. Handing back two paths for three
+    # questions and calling it success is how a caller ends up acting on a
+    # repository it never asked about while the one it needed is missing.
+    return 0 if not unmatched else 1
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
@@ -1552,10 +1649,15 @@ def cmd_sync(args: argparse.Namespace) -> int:
         Repo(index=i, dir=key, remote=url)
         for i, (key, url) in enumerate(registry.tracked.items())
     ]
-    repos, exact = select(repos, args.patterns, fuzzy=args.fuzzy,
-                          case_sensitive=args.case_sensitive)
-    if not repos:
-        die("no repository matched the given patterns")
+    repos, unmatched, fell_back = select(repos, args.patterns,
+                                         fuzzy=args.fuzzy,
+                                         case_sensitive=args.case_sensitive)
+    if unmatched:
+        # Before the network, and before a single repository is touched: being
+        # asked to sync something that is not there is a broken command line,
+        # and syncing the rest of it anyway buries that under the report.
+        asked = ", ".join(repr(p) for p in unmatched)
+        die(f"no repository matched {asked}")
 
     opts = Options(
         base_dir=base_dir,
@@ -1567,12 +1669,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
     mode = ", dry-run" if args.dry_run else ""
     print(f"=== Syncing {len(repos)} repos into {base_dir} "
           f"(jobs={args.jobs}{mode}) ===")
-    if not exact and not args.fuzzy:
+    for pattern in fell_back:
         # Same reason as find's: a fallback that says nothing is a fuzzy
         # default wearing an exact one's name. Here it goes to stdout, with
         # the rest of the progress report.
-        print(f"no repository matched {' '.join(args.patterns)!r} exactly, "
-              f"fell back to fuzzy")
+        print(f"no repository matched {pattern!r} exactly, fell back to fuzzy")
     report_drift(find_drift(registry, walk_repositories(base_dir)))
 
     fill_blank_remotes(repos, registry, config_path, opts,
