@@ -50,9 +50,15 @@ cd sourceget
 did not put there itself:
 
 1. makes `sourceget.py` executable;
-2. symlinks it to `~/.local/bin/sourceget`;
+2. symlinks it to `~/.local/bin/sourceget`, and to `~/.local/bin/srcget` for
+   the typing;
 3. writes an empty Registry at `~/.sourceget/repos.json`, **only if there is
    none** — an existing one is never touched.
+
+The two names are the same program. `srcget` is a shortcut rather than a
+second command, so its help and error messages still say `sourceget`, and
+something else already holding that short name is a note rather than a failed
+install — the canonical name is the only one worth stopping for.
 
 Then classify what you have:
 

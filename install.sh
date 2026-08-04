@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Install sourceget: a symlink on PATH, and a Registry for it to answer from.
+# Install sourceget: two symlinks on PATH, and a Registry for it to answer from.
 #
 #   ./install.sh [BASE_DIR]
 #
@@ -18,6 +18,7 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 script="$repo/sourceget.py"
 bin_dir="${SOURCEGET_BIN_DIR:-$HOME/.local/bin}"
 link="$bin_dir/sourceget"
+short_link="$bin_dir/srcget"
 registry="${SOURCEGET_CONFIG:-$HOME/.sourceget/repos.json}"
 base_dir="${1:-$HOME/code}"
 
@@ -31,22 +32,39 @@ python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
 
 chmod +x "$script"
 
-# --- the symlink ----------------------------------------------------------
+# --- the symlinks ---------------------------------------------------------
+
+# Link one name, and say what stands in the way when something else holds it.
+# The second argument decides whether a collision is fatal: only the canonical
+# name is. srcget is a shortcut, not a second product, so letting it fail an
+# otherwise complete install would leave an idempotent script exiting 1 for
+# good - the main link is already in place and re-running would never fix it.
+link_name() {
+    local link="$1" fatal="$2" current conflict
+    if [ -L "$link" ]; then
+        current="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$link")"
+        if [ "$current" = "$script" ]; then
+            echo "  already linked  $link"
+            return 0
+        fi
+        conflict="$link already points at $current"
+    elif [ -e "$link" ]; then
+        conflict="$link exists and is not a symlink"
+    else
+        ln -s "$script" "$link"
+        echo "  linked          $link -> $script"
+        return 0
+    fi
+    conflict="$conflict; remove it first if you meant to replace it"
+    if [ "$fatal" = fatal ]; then
+        die "$conflict"
+    fi
+    echo "  note            $conflict"
+}
 
 mkdir -p "$bin_dir"
-if [ -L "$link" ]; then
-    current="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$link")"
-    if [ "$current" = "$script" ]; then
-        echo "  already linked  $link"
-    else
-        die "$link already points at $current; remove it first if you meant to replace it"
-    fi
-elif [ -e "$link" ]; then
-    die "$link exists and is not a symlink; remove it first if you meant to replace it"
-else
-    ln -s "$script" "$link"
-    echo "  linked          $link -> $script"
-fi
+link_name "$link" fatal
+link_name "$short_link" optional
 
 case ":$PATH:" in
     *":$bin_dir:"*) ;;
