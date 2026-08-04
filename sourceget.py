@@ -18,8 +18,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as PoolTimeout
+from concurrent.futures import as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,6 +29,7 @@ DEFAULT_CONFIG = Path.home() / ".sourceget" / "repos.json"
 DEFAULT_JOBS = 8
 DEFAULT_TIMEOUT = 600  # hermes-agent alone needs 171s per fetch negotiation
 SLOW_SECONDS = 10
+REDRAW_SECONDS = 1.0  # the live region's cadence; a sync is a minutes-long job
 TIMEOUT_RC = 124  # GNU timeout convention; never becomes the script exit code
 
 CLONED = "cloned"
@@ -909,13 +912,24 @@ def update_submodules(path: Path, opts: Options) -> tuple[int, str]:
     )
 
 
-def timed_sync(repo: Repo, opts: Options) -> Result:
-    """Thin wrapper whose only job is timing the whole sync."""
+def timed_sync(repo: Repo, opts: Options, live: "Live | None" = None) -> Result:
+    """Thin wrapper whose only job is timing the whole sync.
+
+    It is also where the live region is told what is in flight, so sync_repo
+    stays a function of a repository and its options alone: whether anyone is
+    watching is not its concern, and one clock serves both the region and the
+    slow-repository report.
+    """
     start = time.monotonic()
+    if live:
+        live.start(repo.dir, start)
     try:
         res = sync_repo(repo, opts)
     except Exception as exc:  # never let one repo take the pool down
         res = Result(index=repo.index, dir=repo.dir, status=FAILED, detail=str(exc))
+    finally:
+        if live:
+            live.finish(repo.dir)
     res.seconds = time.monotonic() - start
     return res
 
@@ -967,6 +981,107 @@ def explain(output: str, path: Path) -> list[str]:
 
 
 RULE = "=" * 60
+
+ERASE_LINE = "\r\x1b[2K"  # carriage return, then erase the whole line
+
+
+def human_seconds(seconds: float) -> str:
+    """An elapsed time short enough to read at a glance.
+
+    Past a minute a bare second count stops being readable, and the seconds
+    are zero-padded so the column does not jitter as the number rolls.
+    """
+    whole = int(seconds)
+    if whole < 60:
+        return f"{whole}s"
+    return f"{whole // 60}m{whole % 60:02d}s"
+
+
+class Live:
+    """The repositories a sync has in flight, drawn in place on one line.
+
+    Progress lines are printed on completion, so between two of them nothing
+    says which repositories are being worked on - and a large clone can hold
+    that silence for minutes, which reads as a hang. This says who is still
+    running and for how long, longest first, because the one that has been
+    running longest is the one being looked for.
+
+    It writes to stderr and only when that is a terminal. stdout keeps its
+    contract exactly - the drift note, one line per repository, the summary,
+    and no escape codes - so `sync > log` still yields a clean log while the
+    terminal still shows what is happening. Somewhere that overwriting in
+    place means nothing, drawing nothing is the honest answer.
+    """
+
+    def __init__(self, total: int, stream=None):
+        self.total = total
+        self.stream = sys.stderr if stream is None else stream
+        self.active = bool(getattr(self.stream, "isatty", bool)())
+        self.running: dict[str, float] = {}
+        self.lock = threading.Lock()  # workers write it, the main thread reads
+        self.drawn = False
+
+    def start(self, name: str, at: float) -> None:
+        with self.lock:
+            self.running[name] = at
+
+    def finish(self, name: str) -> None:
+        with self.lock:
+            self.running.pop(name, None)
+
+    def snapshot(self, now: float) -> list[tuple[str, float]]:
+        with self.lock:
+            items = [(name, now - at) for name, at in self.running.items()]
+        # Longest first, then by name so equal ages do not shuffle each tick.
+        items.sort(key=lambda item: (-item[1], item[0]))
+        return items
+
+    def render(self, now: float, columns: int) -> str:
+        """One line, never wider than the terminal.
+
+        A line that wraps cannot be erased by the single-line escape that
+        redraws it, so the region would smear down the screen instead of
+        staying in one place. Names are dropped from the slow end and counted
+        instead; the first is placed unconditionally, because a region that
+        drops the very repository it exists to name is worth nothing.
+        """
+        items = self.snapshot(now)
+        if not items:
+            return ""
+        line = f" running {len(items)}/{self.total}"
+        for i, (name, elapsed) in enumerate(items):
+            cell = f"  {name} {human_seconds(elapsed)}"
+            rest = len(items) - i - 1
+            # Reserve the counter's own width now, so bailing out later never
+            # has to cut a name in half to make room for it.
+            reserve = len(f"  +{rest} more") if rest else 0
+            if i and len(line) + len(cell) + reserve > columns:
+                line += f"  +{len(items) - i} more"
+                break
+            line += cell
+        return line[:columns]
+
+    def clear(self) -> None:
+        if self.active and self.drawn:
+            self.stream.write(ERASE_LINE)
+            self.stream.flush()
+            self.drawn = False
+
+    def draw(self, now: float | None = None, columns: int | None = None) -> None:
+        if not self.active:
+            return
+        if now is None:
+            now = time.monotonic()
+        if columns is None:
+            # One short of the width: a line filling it exactly wraps on some
+            # terminals, which is the one thing render() must never allow.
+            columns = shutil.get_terminal_size().columns - 1
+        line = self.render(now, columns)
+        self.clear()
+        if line:
+            self.stream.write(line)
+            self.stream.flush()
+            self.drawn = True
 
 
 def name_width(results: list[Result]) -> int:
@@ -1100,8 +1215,16 @@ repositories on disk in no class, and entries with nothing on disk. sync never
 prompts and never repairs either one - a stale Tracked entry is simply one not
 cloned yet. Only scan resolves drift.
 
+Progress lines are printed as repositories finish, so on a terminal one more
+line is kept redrawn in place naming what is still running and for how long,
+longest first. A large clone can hold the gap between two progress lines for
+minutes, and that silence reads as a hang.
+
 stdout  the drift note, then one progress line per repository, then a summary
-stderr  registry write-back warnings, and any fatal error
+stderr  the live status line while stderr is a terminal, registry write-back
+        warnings, and any fatal error. Redirected, the status line is not
+        drawn at all: overwriting in place means nothing in a file, and the
+        escapes that do it are corruption there.
 exit    0 everything synced
         1 at least one repository failed
         2 unusable Registry, or a pattern that matched nothing
@@ -1460,14 +1583,30 @@ def cmd_sync(args: argparse.Namespace) -> int:
     width = max(len(repo.dir) for repo in repos)
     started = time.monotonic()
     results: list[Result] = []
+    live = Live(total)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(timed_sync, repo, opts) for repo in repos]
-        # Completion order, NOT submission order: one slow repo would
-        # otherwise block every later line and look like a hang.
-        for n, fut in enumerate(as_completed(futures), 1):
-            res = fut.result()
-            results.append(res)
-            print(progress_line(n, total, res, width))
+        pending = {pool.submit(timed_sync, repo, opts, live) for repo in repos}
+        done = 0
+        while pending:
+            # A timeout rather than a ticking thread: waiting for the next
+            # result is already a wait, and expiring it is the redraw cue.
+            try:
+                # Completion order, NOT submission order: one slow repo would
+                # otherwise block every later line and look like a hang.
+                for fut in as_completed(set(pending), timeout=REDRAW_SECONDS):
+                    pending.discard(fut)
+                    res = fut.result()
+                    results.append(res)
+                    done += 1
+                    # Erase first: the region and this line share a terminal,
+                    # and a half-erased region would be left sitting above it.
+                    live.clear()
+                    print(progress_line(done, total, res, width))
+                    live.draw()
+            except PoolTimeout:
+                pass
+            live.draw()
+    live.clear()
 
     return report(results, base_dir, time.monotonic() - started)
 

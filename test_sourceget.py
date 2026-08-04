@@ -9,6 +9,7 @@ Everything here builds its own registry in a tmp_path. Nothing reads the real
 one at ~/.sourceget/repos.json.
 """
 
+import io
 import json
 from pathlib import Path
 
@@ -1126,3 +1127,96 @@ def test_a_script_outside_base_dir_is_nobody(tmp_path):
     elsewhere.parent.mkdir()
     elsewhere.write_text("", encoding="utf-8")
     assert sourceget.self_identity(base, script=elsewhere) is None
+
+
+# --------------------------------------------------------------------------
+# the live region
+# --------------------------------------------------------------------------
+
+
+class FakeTTY(io.StringIO):
+    """A stream that claims to be a terminal, so the region draws."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def test_the_region_stays_silent_when_the_stream_is_not_a_terminal():
+    """Redirected output is archived or read by a program. Overwriting in
+    place means nothing there, and the escapes that do the overwriting are
+    corruption in a log file, so a non-terminal gets nothing at all."""
+    stream = io.StringIO()  # a plain StringIO is not a tty
+    live = sourceget.Live(total=3, stream=stream)
+    live.start("slow", at=0.0)
+    live.draw(now=90.0, columns=80)
+    live.clear()
+    assert stream.getvalue() == ""
+
+
+def test_the_longest_running_repository_comes_first():
+    """The whole point of the region is to name what is stuck, and the one
+    running longest is that answer. Sorting it to the front is what makes it
+    the last thing truncation would ever drop."""
+    live = sourceget.Live(total=9, stream=FakeTTY())
+    live.start("quick", at=50.0)
+    live.start("stuck", at=0.0)
+    live.start("middling", at=20.0)
+    assert [name for name, _ in live.snapshot(now=60.0)] == [
+        "stuck", "middling", "quick"]
+
+
+def test_a_finished_repository_leaves_the_region():
+    """A region still naming work that is already done is the same confident
+    wrong answer a stale Registry gives, just faster."""
+    live = sourceget.Live(total=2, stream=FakeTTY())
+    live.start("a", at=0.0)
+    live.start("b", at=0.0)
+    live.finish("a")
+    assert [name for name, _ in live.snapshot(now=1.0)] == ["b"]
+
+
+def test_the_line_never_outgrows_the_terminal():
+    """A line wider than the terminal wraps, and a wrapped line cannot be
+    erased by the single-line escape that redraws it: the region would smear
+    down the screen instead of staying in one place."""
+    live = sourceget.Live(total=40, stream=FakeTTY())
+    for i in range(12):
+        live.start(f"repo-{i:02d}", at=float(i))
+    line = live.render(now=100.0, columns=80)
+    assert len(line) <= 80
+    assert line.endswith("more")
+    assert "repo-00" in line  # the slowest, and never the one dropped
+
+
+def test_seconds_are_written_for_a_glance():
+    """The region is one line read at a glance while something else has your
+    attention. Past a minute the bare second count stops being readable, and
+    the zero padding keeps the column from jittering as the number rolls."""
+    assert sourceget.human_seconds(0) == "0s"
+    assert sourceget.human_seconds(45.9) == "45s"
+    assert sourceget.human_seconds(60) == "1m00s"
+    assert sourceget.human_seconds(62) == "1m02s"
+
+
+def test_a_redraw_erases_the_one_before_it():
+    """Without the erase, every tick would leave its predecessor behind and a
+    one-second cadence would fill the screen inside a minute."""
+    stream = FakeTTY()
+    live = sourceget.Live(total=2, stream=stream)
+    live.start("a", at=0.0)
+    live.draw(now=1.0, columns=80)
+    first = stream.getvalue()
+    live.draw(now=2.0, columns=80)
+    assert stream.getvalue()[len(first):].startswith("\r\x1b[2K")
+
+
+def test_the_region_is_gone_once_nothing_is_running():
+    """sync ends by printing a summary. A leftover status line stranded above
+    it would claim work is still in flight after the run has finished."""
+    stream = FakeTTY()
+    live = sourceget.Live(total=1, stream=stream)
+    live.start("a", at=0.0)
+    live.draw(now=1.0, columns=80)
+    live.finish("a")
+    live.clear()
+    assert stream.getvalue().endswith("\r\x1b[2K")

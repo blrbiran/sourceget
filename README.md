@@ -134,6 +134,20 @@ An entry whose URL is blank is filled in from the checkout's own `origin` and
 saved back. A checkout whose `origin` disagrees with the Registry produces a
 warning, not a failure.
 
+Progress lines appear as repositories finish. On a terminal, one more line is
+kept redrawn in place below them, naming what is still running and for how
+long — longest first, since that is the one you are looking for:
+
+```console
+[ 2/39] ^ ast-grep       updated   4f2a91c0e..8b7d3e1a2
+ running 3/39   linux 1m02s  llvm-project 58s  zed 12s
+```
+
+That line goes to stderr, and only while stderr is a terminal. So `sourceget
+sync > log.txt` still shows it while writing a log with nothing in it but the
+report — overwriting in place means nothing in a file, and the escape codes
+that do the overwriting are corruption there.
+
 ### `sourceget find <query>`
 
 Prints absolute paths, one per line. The query **names a directory**, and is
