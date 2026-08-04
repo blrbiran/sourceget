@@ -107,6 +107,8 @@ class Options:
     prefer: str | None
     timeout: int
     dry_run: bool
+    # Entries that look like they moved: old identity -> where it turned up.
+    moved: dict[str, str] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
@@ -501,6 +503,25 @@ def ask(identity: str) -> str:
         print("  answer t, u, i or s")
 
 
+# Both spellings and nothing else, for the same reason the classification
+# prompt is that strict: rewriting a path is permanent, and "yeah, probably"
+# must not be read as consent out of its first letter.
+MOVED_CHOICES = {"y": True, "yes": True, "n": False, "no": False}
+
+
+def ask_moved(move: Relocation) -> bool:
+    while True:
+        try:
+            answer = input(f"{move.old} -> {move.new}   moved? [y]es / [n]o ")
+        except EOFError:
+            # No stdin. Same outcome as Ctrl-C: nothing is written.
+            raise KeyboardInterrupt
+        choice = MOVED_CHOICES.get(answer.strip().lower())
+        if choice is not None:
+            return choice
+        print("  answer y or n")
+
+
 def report_drift(drift: Drift) -> None:
     """One line, never a prompt.
 
@@ -524,6 +545,76 @@ def find_drift(registry: Registry, on_disk: list[str]) -> Drift:
         stale=[d for d in list(registry.tracked) + list(registry.untracked)
                + list(registry.ignored) if d not in present],
     )
+
+
+@dataclass
+class Relocation:
+    """One Repository found at a new address: a Stale Entry and an
+    Unclassified Repository shown to be the same thing.
+
+    Drift in both directions at once. Reported like any other drift and never
+    repaired without being asked, but worth telling apart, because the two
+    halves left unpaired cost more than either alone: scan records the new
+    path as a second entry and sync clones the old one back, so the tree ends
+    up carrying two checkouts of one project.
+    """
+
+    old: str  # the Stale Entry
+    new: str  # the Unclassified Repository
+    cls: str  # tracked or untracked; it travels with the repository
+    remote: str
+
+
+def find_relocations(registry: Registry, drift: Drift,
+                     timeout: int = DEFAULT_TIMEOUT) -> list[Relocation]:
+    """Pair up the two halves of the drift, on the evidence of the origin.
+
+    The origin URL is the proof, normalised the way check_origin normalises
+    it, so the directory name is free to change: moving and renaming in one
+    breath is still one action. A matching name alone was rejected as
+    evidence - unrelated repositories called docs or examples are common, and
+    the price of a wrong pairing is a rewritten path in a file with no version
+    history.
+
+    A URL has to identify exactly one entry and exactly one repository on disk
+    for the pair to be offered. Anything ambiguous is passed over in silence,
+    which leaves it reported as ordinary drift.
+
+    Ignored is never considered: it is a bare list, keeping no URL, so there
+    is nothing to match on. That costs little - an Ignored repository is
+    neither synced nor findable, so a stale entry for one cannot produce the
+    duplicate checkout this exists to prevent.
+    """
+    stale_by_url: dict[str, list[str]] = {}
+    for name in drift.stale:
+        cls = registry_class(registry, name)
+        if cls == IGNORED:
+            continue
+        url = (registry.tracked if cls == TRACKED else registry.untracked)[name]
+        if url:
+            stale_by_url.setdefault(normalize_remote(url), []).append(name)
+    if not stale_by_url:
+        # No entry to move anything to. Worth checking first: what follows
+        # runs a git command per unclassified repository.
+        return []
+
+    disk_by_url: dict[str, list[str]] = {}
+    for name in drift.unclassified:
+        url = read_origin(registry.base_dir / name, timeout)
+        if url:
+            disk_by_url.setdefault(normalize_remote(url), []).append(name)
+
+    moves = []
+    for url, olds in stale_by_url.items():
+        news = disk_by_url.get(url, [])
+        if len(olds) != 1 or len(news) != 1:
+            continue
+        cls = registry_class(registry, olds[0])
+        entries = registry.tracked if cls == TRACKED else registry.untracked
+        moves.append(Relocation(old=olds[0], new=news[0], cls=cls,
+                                remote=entries[olds[0]]))
+    moves.sort(key=lambda move: sort_key(move.old))
+    return moves
 
 
 @dataclass
@@ -877,6 +968,16 @@ def fill_blank_remotes(
 def sync_repo(repo: Repo, opts: Options) -> Result:
     path = opts.base_dir / repo.dir
     res = Result(index=repo.index, dir=repo.dir, status=UP_TO_DATE)
+
+    moved_to = opts.moved.get(repo.dir)
+    if moved_to:
+        # Cloning the old path back would recreate it, the entry would stop
+        # being stale, and the evidence of the move would be gone for good -
+        # leaving two checkouts of one project. This repairs nothing and
+        # touches no Registry; it declines to do something probably wrong.
+        res.status = SKIPPED
+        res.detail = f"looks moved to {moved_to}; run 'sourceget scan'"
+        return res
 
     if not path.exists():
         if not repo.remote:
@@ -1280,6 +1381,12 @@ repositories on disk in no class, and entries with nothing on disk. sync never
 prompts and never repairs either one - a stale Tracked entry is simply one not
 cloned yet. Only scan resolves drift.
 
+An entry that looks like it moved - its origin found under another path, and
+that path in no class - is skipped rather than cloned. Cloning it back would
+recreate the old checkout, the entry would stop being stale, and the evidence
+of the move would be gone for good, leaving two checkouts of one project. This
+still repairs nothing and writes nothing; it declines to act, and says so.
+
 Progress lines are printed as repositories finish, so on a terminal one more
 line is kept redrawn in place naming what is still running and for how long,
 longest first. A large clone can hold the gap between two progress lines for
@@ -1361,6 +1468,20 @@ repository is then asked about, one at a time:
   [i]gnored    never synced, never findable.
   [s]kip       ask again next time. The other three are permanent.
 
+A repository moved from one directory to another leaves both halves of the
+drift at once: the old path stale, the new one unclassified. When one entry
+and one repository on disk share an origin URL, that pair is offered first,
+before any classification question:
+
+  loop/ccloop -> tools/ccloop   moved? [y]es / [n]o
+
+Answering yes moves the entry, keeping its class and its URL - the same
+project at a new address. Answering no leaves the old entry alone and asks
+about the new repository like any other. Nothing is guessed: the origin is the
+proof, never a matching name, and a URL that does not identify exactly one
+entry and one repository is passed over in silence. Ignored keeps no URL, so
+it is never offered.
+
 The checkout this script lives in is classified Untracked without asking,
 with a notice: the answer is always the same, and asking again on every
 machine is noise.
@@ -1376,7 +1497,11 @@ simply a repository not cloned yet.
 agent on stdin - and only reports.
 
 stdout  the prompts and a summary
-        with --json, one object: {base_dir, unclassified, stale:[{name, class}]}
+        with --json, one object:
+        {base_dir, unclassified, stale:[{name, class}],
+         moved:[{from, to, class}]}
+        an unconfirmed move stays listed as unclassified and stale as well:
+        it really is both until someone says otherwise
 stderr  directories that could not be read, and any fatal error
 exit    0 nothing is left unclassified
         1 repositories are still unclassified (found, or skipped)
@@ -1515,26 +1640,45 @@ def cmd_scan(args: argparse.Namespace) -> int:
     config_path = resolve_config_path(args.config)
     registry = load_registry(config_path)
     drift = find_drift(registry, walk_repositories(registry.base_dir))
+    moves = find_relocations(registry, drift)
 
     if args.json:
         print(json.dumps({
             "base_dir": str(registry.base_dir),
+            # A candidate stays in both lists until it is confirmed. It really
+            # is unclassified - the repository on disk is one the Registry
+            # does not know, and sync would still clone the old path back - so
+            # dropping it here would exit 0 and report drift that is not gone.
             "unclassified": drift.unclassified,
             "stale": [{"name": name, "class": registry_class(registry, name)}
                       for name in drift.stale],
+            "moved": [{"from": m.old, "to": m.new, "class": m.cls}
+                      for m in moves],
         }, ensure_ascii=False, indent=2))
         return 1 if drift.unclassified else 0
 
-    if drift.stale:
-        print(f"stale: {len(drift.stale)} classified repositories are not on "
+    confirmed = []
+    for move in moves:
+        # Before the classification round: being asked to classify a
+        # repository that already has a class, under its old address, is a
+        # question with no right answer.
+        if ask_moved(move):
+            confirmed.append(move)
+    arrived = {move.new for move in confirmed}
+
+    left_stale = [name for name in drift.stale
+                  if name not in {move.old for move in confirmed}]
+    if left_stale:
+        print(f"stale: {len(left_stale)} classified repositories are not on "
               f"disk, left alone (normal for a Tracked entry not cloned yet)")
-    if not drift.unclassified:
+    to_classify = [name for name in drift.unclassified if name not in arrived]
+    if not to_classify and not confirmed:
         print("nothing to classify")
         return 0
 
     me = self_identity(registry.base_dir)
     answers: dict[str, str] = {}
-    for identity in drift.unclassified:
+    for identity in to_classify:
         if identity == me:
             # The answer is always the same, and asking again on every machine
             # is noise. A notice, not a silent decision.
@@ -1543,9 +1687,16 @@ def cmd_scan(args: argparse.Namespace) -> int:
             continue
         answers[identity] = ask(identity)
 
-    # Only now, with every question answered. An interrupted scan leaves the
-    # registry exactly as it found it, because a half-classified one gives the
-    # owner no way to tell which answers were recorded.
+    # Only now, with every question answered - the move round included. An
+    # interrupted scan leaves the registry exactly as it found it, because a
+    # half-classified one gives the owner no way to tell which answers were
+    # recorded.
+    for move in confirmed:
+        # The class and the URL travel with the repository: it is the same
+        # project at a new address, not a new one to classify from scratch.
+        entries = registry.tracked if move.cls == TRACKED else registry.untracked
+        entries.pop(move.old, None)
+        entries[move.new] = move.remote
     recorded = 0
     for identity, choice in answers.items():
         if choice == SKIP:
@@ -1560,12 +1711,15 @@ def cmd_scan(args: argparse.Namespace) -> int:
             target[identity] = url
         recorded += 1
 
-    if recorded:
+    if recorded or confirmed:
         try:
             write_registry(config_path, registry)
         except (OSError, ValueError) as exc:
             die(f"cannot write {config_path}: {exc}")
-        print(f"recorded {recorded} classification(s) in {config_path}")
+        noted = [f"{recorded} classification(s)"] if recorded else []
+        if confirmed:
+            noted.append(f"{len(confirmed)} move(s)")
+        print(f"recorded {' and '.join(noted)} in {config_path}")
     skipped = sum(1 for choice in answers.values() if choice == SKIP)
     if skipped:
         print(f"{skipped} left unclassified; scan will ask again")
@@ -1659,11 +1813,14 @@ def cmd_sync(args: argparse.Namespace) -> int:
         asked = ", ".join(repr(p) for p in unmatched)
         die(f"no repository matched {asked}")
 
+    drift = find_drift(registry, walk_repositories(base_dir))
     opts = Options(
         base_dir=base_dir,
         prefer=args.prefer,
         timeout=args.timeout,
         dry_run=args.dry_run,
+        moved={m.old: m.new for m in find_relocations(registry, drift,
+                                                      args.timeout)},
     )
 
     mode = ", dry-run" if args.dry_run else ""
@@ -1674,7 +1831,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         # default wearing an exact one's name. Here it goes to stdout, with
         # the rest of the progress report.
         print(f"no repository matched {pattern!r} exactly, fell back to fuzzy")
-    report_drift(find_drift(registry, walk_repositories(base_dir)))
+    report_drift(drift)
 
     fill_blank_remotes(repos, registry, config_path, opts,
                        write_back=not args.no_write_back)

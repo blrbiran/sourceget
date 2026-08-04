@@ -23,8 +23,8 @@
 |---|---|
 | Code | `sourceget.py`, one file, stdlib only, Python 3.9 floor. Commands: `sync` / `find` / `scan` / `help`. |
 | Tests | `test_sourceget.py`. They build registries in `tmp_path` and never read the real one. Count changes as work lands — run them rather than trusting a number written here. |
-| Docs | `README.md` (commands, exit codes, registry format, an agent section), `CONTEXT.md` (glossary), `docs/adr/` (three decisions). |
-| Install | `install.sh`, idempotent; refuses to replace a symlink or file it did not create, and never touches an existing Registry. |
+| Docs | `README.md` (commands, exit codes, registry format, an agent section), `CONTEXT.md` (glossary), `docs/adr/` (four decisions). |
+| Install | `install.sh`, idempotent; links both `sourceget` and `srcget`. Refuses to replace a symlink or file it did not create — fatally for the canonical name, as a note for the short one — and never touches an existing Registry. |
 | Registry | `~/.sourceget/repos.json`, roughly 50 Tracked plus a handful of Untracked and one Ignored; `base_dir` is `~/code/skills` as authored. Re-derive counts with `scan --json` against a copy rather than quoting this row. |
 | Tree | 0 unclassified. A handful of Tracked entries are stale — not cloned yet, which is normal and keeps `scan --json` at exit 0. |
 
@@ -53,6 +53,15 @@ table is only a map to it.
 | `exact` is false under `--fuzzy` too: the field says which stage answered, not how good the hit looks | ADR-0003, tests |
 | `find '*'` survives as a fallback rather than as a special case | ADR-0003, tests |
 | A fallback note goes to stderr for `find`, stdout for `sync` (where the progress report lives) | `cmd_sync`, README |
+| `find` and `sync` take several names, each resolved on its own; one exact hit never cancels another's fallback | [ADR-0003](../adr/0003-lookup-matches-exactly-and-announces-a-fallback.md), "Amended" |
+| Every name must be answered: `find` exits 1 on any miss, `sync` exits 2 before touching anything | ADR-0003 "Amended", tests |
+| The "no match" note is printed only when more than one name was asked | `cmd_find` comment, ADR-0003 |
+| A Relocation is proved by the origin URL, never by a matching name, and only when it is unambiguous | [ADR-0004](../adr/0004-a-moved-repository-is-offered-as-a-move.md) |
+| `scan` asks before moving an entry; `sync` skips a moved-looking entry rather than cloning it back | ADR-0004 |
+| An unconfirmed move stays listed as unclassified *and* stale in `scan --json` | ADR-0004, tests |
+| Ignored is never a Relocation candidate — a bare list keeps no URL | `find_relocations` docstring, ADR-0004 |
+| The sync status line is stderr-and-terminal-only; stdout keeps its contract | `Live` docstring, README |
+| Upstream "archived" is deliberately not detected | Open items |
 
 ## Landmines
 
@@ -89,7 +98,19 @@ table is only a map to it.
    `load_registry` + `write_registry` pass over it, after confirming
    `cd ~/.sourceget && git status --short` is empty — so the diff is reviewable
    and `git checkout` is a full undo.
-2. **Pre-existing lint.** `die()` is annotated `-> "typing.NoReturn"` with a
+2. **Closed by decision, not by work: upstream archiving.** The owner was
+   asked on 2026-08-05 what should happen when a Tracked repository's upstream
+   is archived, and chose to do nothing. Do not reopen it without them. The
+   reasoning: git has no notion of archived, so an archived repository clones
+   and pulls exactly as before and `sync` never fails on it; detecting the
+   state needs a per-host platform API, a token and a network call, which
+   contradicts "one file, no dependencies"; and the only action worth taking
+   afterwards — stop syncing it, keep it findable — is already what Untracked
+   means. What is genuinely missing is a way to *reclassify* an entry that is
+   already classified (`scan` only asks about ones it does not know), so today
+   that is a hand-edit of `repos.json`. It was judged too small to reverse
+   later to be worth an ADR.
+3. **Pre-existing lint.** `die()` is annotated `-> "typing.NoReturn"` with a
    `# noqa: F821` and no `typing` import. Harmless under
    `from __future__ import annotations`; left alone as it predates this work.
 

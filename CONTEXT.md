@@ -101,3 +101,11 @@ _Avoid_: new repo, untracked (that word is taken)
 Drift in the registry-has-it direction: a classified Repository missing from
 disk. Normal for a Tracked entry not yet cloned; a dead entry for an Untracked
 or Ignored one.
+
+**Relocation**:
+Drift in both directions at once: a Stale Entry and an Unclassified Repository
+shown to be the same Repository, which has simply been given a new address.
+The proof is the origin URL, never the directory name — so a Repository moved
+and renamed in one action is still one Relocation. Unproven is not reported:
+the two halves stay ordinary Drift.
+_Avoid_: rename (the name need not change), duplicate

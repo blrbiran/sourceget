@@ -1305,3 +1305,186 @@ def test_sync_falls_back_per_pattern():
     chosen, unmatched, fell_back = sourceget.select(repos, ["ccloop", "loop"])
     assert [r.dir for r in chosen] == ["ccloop", "loop/a", "loop/b"]
     assert (unmatched, fell_back) == ([], ["loop"])
+
+
+# --------------------------------------------------------------------------
+# relocations
+# --------------------------------------------------------------------------
+
+
+def drift_of(config):
+    registry = sourceget.load_registry(config)
+    on_disk = sourceget.walk_repositories(registry.base_dir)
+    return registry, sourceget.find_drift(registry, on_disk)
+
+
+def origin_is(monkeypatch, url):
+    monkeypatch.setattr(sourceget, "read_origin", lambda path, timeout: url)
+
+
+def bare_registry(tmp_path, **classes):
+    path = tmp_path / "repos.json"
+    path.write_text(json.dumps({
+        "base_dir": str(tmp_path / "base"),
+        "tracked_repos": classes.get("tracked", {}),
+        "untracked_repos": classes.get("untracked", {}),
+        "ignored_repos": classes.get("ignored", []),
+    }), encoding="utf-8")
+    return path
+
+
+def test_a_moved_repository_is_recognised_by_its_origin(tmp_path, monkeypatch):
+    """A move leaves both halves of the drift at once: the old path stale, the
+    new one unclassified. Left unpaired, scan records a second entry and sync
+    clones the old path back, and the tree ends up carrying two checkouts of
+    one project - which is the whole reason for looking."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"], missing=["ccloop"],
+                              as_repos=True)
+    make_repo(tmp_path / "base", "tools/ccloop")
+    origin_is(monkeypatch, "git@example.com:ccloop.git")
+    registry, drift = drift_of(config)
+    assert [(m.old, m.new, m.cls)
+            for m in sourceget.find_relocations(registry, drift)] == [
+        ("ccloop", "tools/ccloop", "tracked")]
+
+
+def test_a_move_that_also_renames_is_still_a_move(tmp_path, monkeypatch):
+    """Moving and renaming in one breath is one action. The origin is what
+    proves identity, so the directory name is free to change."""
+    config = registry_on_disk(tmp_path, tracked=["loop/ccloop"],
+                              missing=["loop/ccloop"], as_repos=True)
+    make_repo(tmp_path / "base", "tools/renamed")
+    origin_is(monkeypatch, "git@example.com:loop/ccloop.git")
+    registry, drift = drift_of(config)
+    assert [(m.old, m.new)
+            for m in sourceget.find_relocations(registry, drift)] == [
+        ("loop/ccloop", "tools/renamed")]
+
+
+def test_two_entries_sharing_an_origin_are_left_alone(tmp_path, monkeypatch):
+    """The reward for guessing here is a rewritten path in a file with no
+    version history. Ambiguity has to produce silence, not a best effort."""
+    config = bare_registry(tmp_path, tracked={
+        "a": "git@example.com:same.git", "b": "git@example.com:same.git"})
+    make_repo(tmp_path / "base", "new-home")
+    origin_is(monkeypatch, "git@example.com:same.git")
+    registry, drift = drift_of(config)
+    assert sourceget.find_relocations(registry, drift) == []
+
+
+def test_an_ignored_entry_is_never_a_relocation(tmp_path, monkeypatch):
+    """Ignored is a bare list because a URL for something never synced and
+    never findable is noise. With no URL there is no evidence, and a matching
+    name alone was rejected as evidence - it is how unrelated repositories
+    called docs or examples would get paired."""
+    config = registry_on_disk(tmp_path, ignored=["scratch"],
+                              missing=["scratch"], as_repos=True)
+    make_repo(tmp_path / "base", "moved-scratch")
+    origin_is(monkeypatch, "git@example.com:scratch.git")
+    registry, drift = drift_of(config)
+    assert sourceget.find_relocations(registry, drift) == []
+
+
+def test_an_entry_with_no_url_is_no_evidence(tmp_path, monkeypatch):
+    config = bare_registry(tmp_path, tracked={"gone": ""})
+    make_repo(tmp_path / "base", "arrived")
+    origin_is(monkeypatch, "git@example.com:gone.git")
+    registry, drift = drift_of(config)
+    assert sourceget.find_relocations(registry, drift) == []
+
+
+def test_confirming_a_move_rewrites_the_path_and_keeps_the_class(
+        tmp_path, capsys, monkeypatch):
+    """The class and the URL travel with the repository: it is the same
+    project at a new address, not a new one to classify from scratch. Only one
+    question is asked, so replies running dry would fail this test."""
+    config = registry_on_disk(tmp_path, untracked=["mine"], missing=["mine"],
+                              as_repos=True)
+    make_repo(tmp_path / "base", "projects/mine")
+    origin_is(monkeypatch, "git@example.com:mine.git")
+    replies(monkeypatch, "y")
+    code, _, _ = scan_run(capsys, config)
+    registry = sourceget.load_registry(config)
+    assert code == 0  # both halves of the drift resolved at once
+    assert registry.untracked == {"projects/mine": "git@example.com:mine.git"}
+    assert registry.tracked == {}
+
+
+def test_declining_a_move_leaves_both_sides_alone(tmp_path, capsys,
+                                                  monkeypatch):
+    """Answering no means these are two repositories that happen to share an
+    origin. The new one is then classified like any other, and the old entry
+    stays exactly where it was - scan repairs nothing it was not told to."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"], missing=["ccloop"],
+                              as_repos=True)
+    make_repo(tmp_path / "base", "tools/ccloop")
+    origin_is(monkeypatch, "git@example.com:ccloop.git")
+    replies(monkeypatch, "n", "t")
+    code, _, _ = scan_run(capsys, config)
+    assert code == 0
+    assert set(sourceget.load_registry(config).tracked) == {
+        "ccloop", "tools/ccloop"}
+
+
+def test_only_y_or_n_answers_the_move_question(tmp_path, capsys, monkeypatch):
+    """Same rule as the classification prompt: a permanent decision must not
+    be read out of the first letter of free text."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"], missing=["ccloop"],
+                              as_repos=True)
+    make_repo(tmp_path / "base", "tools/ccloop")
+    origin_is(monkeypatch, "git@example.com:ccloop.git")
+    replies(monkeypatch, "yeah, probably", "yes")
+    code, _, _ = scan_run(capsys, config)
+    assert code == 0
+    assert set(sourceget.load_registry(config).tracked) == {"tools/ccloop"}
+
+
+def test_nothing_is_written_when_the_move_question_is_interrupted(
+        tmp_path, monkeypatch):
+    """The move round is part of the same all-or-nothing pass: a registry
+    holding some answers and not others gives no way to tell which."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"], missing=["ccloop"],
+                              as_repos=True)
+    make_repo(tmp_path / "base", "tools/ccloop")
+    origin_is(monkeypatch, "git@example.com:ccloop.git")
+    before = config.read_text(encoding="utf-8")
+
+    def closed(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", closed)
+    with pytest.raises(KeyboardInterrupt):
+        sourceget.main(["scan", "-c", str(config)])
+    assert config.read_text(encoding="utf-8") == before
+
+
+def test_scan_json_reports_a_move_without_calling_the_tree_clean(
+        tmp_path, capsys, monkeypatch):
+    """An unconfirmed candidate is still unclassified: the repository on disk
+    is one the Registry does not know, and sync would still clone the old path
+    back. Dropping it from the other two lists would exit 0 and tell an agent
+    the drift was gone."""
+    config = registry_on_disk(tmp_path, tracked=["ccloop"], missing=["ccloop"],
+                              as_repos=True)
+    make_repo(tmp_path / "base", "tools/ccloop")
+    origin_is(monkeypatch, "git@example.com:ccloop.git")
+    code, out, _ = scan_run(capsys, config, "--json")
+    payload = json.loads(out)
+    assert code == 1
+    assert payload["moved"] == [
+        {"from": "ccloop", "to": "tools/ccloop", "class": "tracked"}]
+    assert payload["unclassified"] == ["tools/ccloop"]
+    assert payload["stale"] == [{"name": "ccloop", "class": "tracked"}]
+
+
+def test_sync_will_not_clone_a_repository_that_moved(tmp_path):
+    """Cloning the old path back recreates it, the entry stops being stale,
+    and the evidence of the move is gone for good - leaving two checkouts of
+    one project, which is exactly what the detection exists to prevent. It
+    refuses to act rather than repairing anything: the Registry is untouched."""
+    opts = sourceget.Options(base_dir=tmp_path, prefer=None, timeout=5,
+                             dry_run=False, moved={"old": "new"})
+    repo = sourceget.Repo(index=0, dir="old", remote="git@example.com:x.git")
+    res = sourceget.sync_repo(repo, opts)
+    assert res.status == sourceget.SKIPPED
+    assert "new" in res.detail

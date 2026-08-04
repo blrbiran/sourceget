@@ -86,13 +86,17 @@ questions that matter are *do we sync it* and *can it be found*:
 | **Untracked** | no | yes | A project whose git you drive yourself. The path still has to be discoverable; the working tree stays yours. |
 | **Ignored** | no | no | Scratch and temporary checkouts that must not show up in any result. |
 
-Two more terms you will meet in the output:
+Three more terms you will meet in the output:
 
 - **Unclassified** — a repository on disk that is in no class. `find` cannot
   answer for it. Every command that walks the tree says how many there are;
   only `scan` resolves them.
 - **Stale** — a classified entry with nothing on disk. Perfectly normal for a
   Tracked entry you have not cloned yet. Reported, never removed for you.
+- **Relocation** — both of those at once, proved to be one repository by its
+  origin: something you moved. `scan` offers it as a move; `sync` refuses to
+  clone the old path back. See
+  [ADR-0004](docs/adr/0004-a-moved-repository-is-offered-as-a-move.md).
 
 A repository is identified by its path **relative to `base_dir`** — `ripgrep`,
 or `tools/ripgrep`. Walking stops at each repository, so submodules, git
@@ -151,7 +155,7 @@ sync > log.txt` still shows it while writing a log with nothing in it but the
 report — overwriting in place means nothing in a file, and the escape codes
 that do the overwriting are corruption there.
 
-### `sourceget find <query>`
+### `sourceget find <query> ...`
 
 Prints absolute paths, one per line. The query **names a directory**, and is
 matched exactly: the whole identity, or its trailing segments. `ccloop` and
@@ -224,6 +228,21 @@ a decision.
 **Nothing is written until every question has been answered.** Ctrl-C, or a
 closed stdin, leaves the Registry exactly as it was: a half-classified one
 would give you no way to tell which answers had been recorded.
+
+**A repository you moved is offered as a move, not as a stranger.** Moving one
+directory to another leaves both halves of the drift at once — the old path
+stale, the new one unclassified. When one entry and one repository on disk
+share an origin, that pair is put to you before any classification question:
+
+```
+loop/ccloop -> tools/ccloop   moved? [y]es / [n]o
+```
+
+Yes moves the entry, keeping its class and its URL — the same project at a new
+address. No leaves the old entry alone and asks about the new repository like
+any other. Nothing is guessed: the origin is the proof, never a matching name,
+and a URL that does not identify exactly one entry and one repository is passed
+over in silence. Ignored keeps no URL, so it is never offered.
 
 The checkout sourceget itself lives in is classified Untracked without asking,
 with a notice. The answer is always the same, and asking again on every
@@ -358,13 +377,23 @@ when clean:
 ```json
 {
   "base_dir": "/Users/you/code",
-  "unclassified": ["tools/new-thing"],
-  "stale": [{"name": "old-thing", "class": "untracked"}]
+  "unclassified": ["tools/new-thing", "tools/ccloop"],
+  "stale": [{"name": "old-thing", "class": "untracked"},
+            {"name": "loop/ccloop", "class": "tracked"}],
+  "moved": [{"from": "loop/ccloop", "to": "tools/ccloop",
+             "class": "tracked"}]
 }
 ```
 
 A `stale` entry in class `tracked` is just one not cloned yet; in `untracked`
 or `ignored` it is a dead entry.
+
+`moved` pairs up the two halves of the drift when one entry and one repository
+on disk share an origin — the repository was given a new address. It is
+advisory: a candidate stays listed as `unclassified` and `stale` as well,
+because until someone confirms it, it is both. That also keeps the exit code
+honest — a tree whose only drift is an unconfirmed move still exits `1`, and
+`sync` would still be looking at an entry it cannot safely clone.
 
 Rules of thumb:
 
@@ -405,11 +434,11 @@ The full reasoning is
 python3 -m pytest test_sourceget.py -q
 ```
 
-131 tests, no dependencies beyond pytest. They build their own registries in
+No dependencies beyond pytest. They build their own registries in
 temporary directories and never read the real one.
 
 - [`CONTEXT.md`](CONTEXT.md) — the vocabulary. Terms only, no implementation.
-- [`docs/adr/`](docs/adr/) — the three structural decisions and why.
+- [`docs/adr/`](docs/adr/) — the structural decisions and why.
 - Python 3.9 is the floor (`Path.is_relative_to`); `from __future__ import
   annotations` is what keeps the `str | None` hints working there.
 
