@@ -9,11 +9,15 @@
 3. `python3 -m pytest test_sourceget.py -q` must stay green before any commit.
 4. **Never write `~/.sourceget/repos.json`.** Copy it and point `-c` at the copy.
 5. **Never run `git push`.** That is the owner's step, and they do it promptly.
+   Expect unpushed commits: `git log --oneline origin/main..HEAD`.
 6. The origin is public: before every commit, check no private repository name
    or absolute home path reached a tracked file.
-7. One thing is deliberately unfinished — see Open items.
+7. Nothing is half-done. Open items are decisions parked by the owner, not
+   work left behind — read them before proposing either one again.
 8. Per-change rationale is in the commit messages, not here:
    `git log --oneline -- sourceget.py`.
+9. One thing is waiting on the owner, not on you: `srcget` exists in
+   `install.sh` but is not linked on this machine until they re-run it.
 
 ---
 
@@ -27,6 +31,25 @@
 | Install | `install.sh`, idempotent; links both `sourceget` and `srcget`. Refuses to replace a symlink or file it did not create — fatally for the canonical name, as a note for the short one — and never touches an existing Registry. |
 | Registry | `~/.sourceget/repos.json`, roughly 50 Tracked plus a handful of Untracked and one Ignored; `base_dir` is `~/code/skills` as authored. Re-derive counts with `scan --json` against a copy rather than quoting this row. |
 | Tree | 0 unclassified. A handful of Tracked entries are stale — not cloned yet, which is normal and keeps `scan --json` at exit 0. |
+
+## What the 2026-08-05 session added
+
+Four features, one commit each, specified by grilling before any code was
+written. Read the commit messages for the reasoning — none of it is repeated
+here. Find them with `git log --oneline -5 -- sourceget.py install.sh`; the
+subjects begin "Install a short name", "Say which repositories are still
+running", "Ask for several repositories at once", "Recognise a repository that
+moved".
+
+| | |
+|---|---|
+| `srcget` | A second symlink. Same program, same `prog` in help, so one canonical name survives in every message. |
+| sync's live line | Names what is still running, redrawn in place. stderr, terminal only. |
+| Several names at once | `find a b c` and `sync a b c`, each name resolved on its own. Exit codes tightened; `find --json` grew `unmatched` and per-hit attribution. |
+| Relocation | A moved repository is offered as a move rather than duplicated. [ADR-0004](../adr/0004-a-moved-repository-is-offered-as-a-move.md). |
+
+A fifth request — detect an archived upstream — was closed with no code by the
+owner's decision. See Open items.
 
 ## Decisions already settled
 
@@ -80,6 +103,13 @@ table is only a map to it.
   entry names and for `/Users/<name>/...` absolute paths; an absolute home path
   slipped into this very file once and had to be caught before it was pushed.
   Verify with `git grep -il <name>` over tracked files and `git log --all -S<name>`.
+- **The tests never run git.** `make_repo()` creates a bare `.git` *directory*,
+  nothing more, so anything that shells out returns failure. Code reading a
+  remote must be stubbed: there is a `no_git_calls` fixture, and
+  `origin_is(monkeypatch, url)` for the relocation tests. `replies(monkeypatch,
+  ...)` feeds `scan`'s prompts and fails the test — rather than hanging — if
+  more questions are asked than answers given. Writing a test that quietly
+  depends on a real git binary is the easiest way to make this suite flaky.
 - **Python 3.9.** `from __future__ import annotations` is what keeps the
   `str | None` hints working; `Path.is_relative_to` is the newest API used.
 - **Interactive `rm` alias.** In this shell `rm` prompts and, with no stdin,
@@ -121,9 +151,12 @@ exercised the `.bak`-plus-atomic-replace write path end to end.
 ## Suggested skills
 
 - `mattpocock-skills:grilling` with `mattpocock-skills:domain-modeling` — how
-  the 2026-08-03 change was specified. Requirements here tend to collide with
-  decisions already recorded in tests and commit messages; surfacing the
-  collision before coding is what this project expects.
+  the 2026-08-03 and 2026-08-05 changes were specified, and the expected way in.
+  Requirements here reliably collide with decisions already recorded in tests,
+  ADRs and commit messages; surfacing the collision *before* coding is what
+  this project expects. Two of the five requests in the 2026-08-05 session
+  changed shape once the collision was named, and one turned out to need no
+  code at all.
 - `superpowers:test-driven-development` — every behaviour above has a test that
   states *why* it matters, not just what it does. Match that.
 - `superpowers:verification-before-completion` — the standard here is evidence
