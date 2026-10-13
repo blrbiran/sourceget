@@ -1027,6 +1027,17 @@ def test_scan_json_says_which_class_a_stale_entry_was_in(tmp_path, capsys):
     ]
 
 
+def test_scan_names_each_stale_entry_and_its_class(tmp_path, capsys, monkeypatch):
+    """A count alone sends the owner to the JSON to find out which entries,
+    and the class is the verdict: tracked is not cloned yet, untracked is dead."""
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted"))
+    config = registry_on_disk(tmp_path, tracked=["not-yet"], untracked=["dead"],
+                              missing=["not-yet", "dead"], as_repos=True)
+    _, out, _ = scan_run(capsys, config)
+    assert "  not-yet (tracked)" in out.splitlines()
+    assert "  dead (untracked)" in out.splitlines()
+
+
 def test_scan_json_never_asks(tmp_path, capsys, monkeypatch):
     """A prompt would hang an agent on stdin, which is the whole reason this
     mode exists."""

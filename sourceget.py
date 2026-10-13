@@ -1671,6 +1671,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if left_stale:
         print(f"stale: {len(left_stale)} classified repositories are not on "
               f"disk, left alone (normal for a Tracked entry not cloned yet)")
+        for name in left_stale:
+            print(f"  {name} ({registry_class(registry, name)})")
     to_classify = [name for name in drift.unclassified if name not in arrived]
     if not to_classify and not confirmed:
         print("nothing to classify")
