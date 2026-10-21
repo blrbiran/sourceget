@@ -1787,3 +1787,94 @@ def test_ignored_dirs_survive_a_rewrite_in_registry_order(tmp_path):
 @pytest.mark.parametrize("bad", [["x", "x"], ["/abs"], ["../out"], "x"])
 def test_a_malformed_ignored_dirs_is_refused(tmp_path, bad):
     refuses(with_ignored_dirs(tmp_path, bad))
+
+
+# --------------------------------------------------------------------------
+# list
+# --------------------------------------------------------------------------
+
+
+def list_run(capsys, config, *argv, command="list"):
+    code = sourceget.main([command, *argv, "-c", str(config)])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_list_shows_every_findable_entry_and_its_path(tmp_path, capsys):
+    """The inventory answers "what do I have and where", so both findable
+    classes appear, each with the absolute path find would hand out."""
+    config = registry_on_disk(tmp_path, tracked=["a"], untracked=["b"])
+    code, out, _ = list_run(capsys, config)
+    base = tmp_path / "base"
+    assert code == 0
+    assert out.splitlines() == [
+        str(base),
+        f"  tracked    a  {base / 'a'}",
+        f"  untracked  b  {base / 'b'}",
+    ]
+
+
+def test_list_never_shows_ignored(tmp_path, capsys):
+    """Never appearing in any result is what Ignored means; an inventory is a
+    result."""
+    config = registry_on_disk(tmp_path, tracked=["a"], ignored=["scratch"])
+    assert "scratch" not in list_run(capsys, config)[1]
+
+
+def test_list_shows_a_missing_entry_and_says_so(tmp_path, capsys):
+    """Unlike find, which must never hand out a path to nothing, an inventory
+    exists to show the gaps - and a missing entry is not a failure."""
+    config = registry_on_disk(tmp_path, tracked=["here", "not-yet"],
+                              missing=["not-yet"])
+    code, out, _ = list_run(capsys, config)
+    base = tmp_path / "base"
+    assert code == 0
+    assert out.splitlines()[1:] == [
+        f"  tracked    here     {base / 'here'}",
+        f"  tracked    not-yet  {base / 'not-yet'}  missing",
+    ]
+
+
+def test_ls_is_list(tmp_path, capsys):
+    config = registry_on_disk(tmp_path, tracked=["a"], untracked=["b"])
+    assert list_run(capsys, config, command="ls") == list_run(capsys, config)
+
+
+def test_list_runs_no_git(tmp_path, capsys, monkeypatch):
+    """Plain list must stay instant; only --heat may pay for git."""
+    monkeypatch.setattr(sourceget, "run_git",
+                        lambda *a, **k: pytest.fail("ran git"))
+    config = registry_on_disk(tmp_path, tracked=["a"], as_repos=True)
+    assert list_run(capsys, config)[0] == 0
+
+
+def test_list_groups_by_collection(tmp_path, capsys):
+    config = two_collections(tmp_path,
+                             code={"tracked_repos": {"x": ""}},
+                             work={"untracked_repos": {"x": ""}})
+    out = list_run(capsys, config)[1].splitlines()
+    assert out == [
+        str(tmp_path / "code"), f"  tracked    x  {tmp_path / 'code' / 'x'}",
+        "",
+        str(tmp_path / "work"), f"  untracked  x  {tmp_path / 'work' / 'x'}",
+    ]
+
+
+def test_list_json_is_flat_and_says_where_each_name_is_relative_to(
+        tmp_path, capsys):
+    config = two_collections(tmp_path, code={"tracked_repos": {"x": ""}},
+                             work={})
+    write(tmp_path, {"collections": {
+        str(tmp_path / "code"): {"tracked_repos": {"x": ""}},
+        str(tmp_path / "work"): {"untracked_repos": {"gone": ""}},
+    }})
+    code, out, _ = list_run(capsys, config, "--json")
+    assert code == 0
+    assert json.loads(out) == {"repos": [
+        {"name": "x", "path": str(tmp_path / "code" / "x"),
+         "base_dir": str(tmp_path / "code"), "class": "tracked",
+         "present": True},
+        {"name": "gone", "path": str(tmp_path / "work" / "gone"),
+         "base_dir": str(tmp_path / "work"), "class": "untracked",
+         "present": False},
+    ]}

@@ -1670,11 +1670,33 @@ exit    0 nothing is left unclassified
         130 interrupted; nothing was written
 """
 
+LIST_DESCRIPTION = """\
+List every Tracked and Untracked repository, and where it lives. `ls` is the
+same command.
+
+An inventory, not a Lookup: it answers from the Registry like find, but an
+entry with nothing on disk is listed too, marked missing, because the gaps are
+part of what an inventory is for. Ignored is never listed - never appearing
+in any result is what Ignored means.
+
+Grouped by Collection, each in Registry Order, Tracked and Untracked side by
+side. No git is run, so it is instant.
+
+stdout  one header per base dir, then one line per repository:
+          class  name  absolute path  [missing]
+        with --json, one object:
+        {repos: [{name, path, base_dir, class, present}]}
+        name is relative to base_dir, as in find --json
+stderr  any fatal error
+exit    0 listed, even if some entries are missing
+        2 unusable Registry
+"""
+
 HELP_DESCRIPTION = """\
 Print help for sourceget, or for one command. The same as --help.
 
 There is no --json here: help is prose for a reader, and the machine-readable
-surface is `find --json` and `scan --json`.
+surface is `find --json`, `list --json` and `scan --json`.
 
 stdout  the help text
 stderr  nothing
@@ -1754,6 +1776,17 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
     find.add_argument("--json", action="store_true",
                       help="print one JSON object instead of bare paths")
 
+    listing = sub.add_parser(
+        "list",
+        aliases=["ls"],
+        parents=[common],
+        help="list every Tracked and Untracked repository and its path",
+        description=LIST_DESCRIPTION,
+        formatter_class=HelpFormatter,
+    )
+    listing.add_argument("--json", action="store_true",
+                         help="print one JSON object instead of a table")
+
     scan = sub.add_parser(
         "scan",
         parents=[common],
@@ -1794,6 +1827,8 @@ def main(argv: list[str]) -> int:
         return cmd_find(args)
     if args.command == "scan":
         return cmd_scan(args)
+    if args.command in ("list", "ls"):
+        return cmd_list(args)
     return cmd_sync(args)
 
 
@@ -1908,6 +1943,62 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if skipped:
         print(f"{skipped} left unclassified; scan will ask again")
     return 1 if skipped else 0
+
+
+@dataclass
+class Entry:
+    """One line of list: a findable entry, whether or not it is on disk."""
+
+    name: str
+    path: Path
+    base_dir: Path
+    cls: str
+    present: bool
+
+
+def list_entries(collection: Collection) -> list[Entry]:
+    entries = [
+        Entry(name=name, path=collection.base_dir / name,
+              base_dir=collection.base_dir, cls=cls,
+              # A directory, as find requires, so the two never disagree about
+              # what is there.
+              present=(collection.base_dir / name).is_dir())
+        for names, cls in ((collection.tracked, TRACKED),
+                           (collection.untracked, UNTRACKED))
+        for name in names
+    ]
+    entries.sort(key=lambda e: sort_key(e.name))
+    return entries
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    registry = load_registry(resolve_config_path(args.config))
+    groups = [(c, list_entries(c)) for c in registry.collections]
+
+    if args.json:
+        print(json.dumps({
+            # Flat, each entry carrying its base_dir, the way find --json
+            # reports hits: a caller iterating repositories should not have to
+            # walk a nesting it does not care about.
+            "repos": [
+                {"name": e.name, "path": str(e.path),
+                 "base_dir": str(e.base_dir), "class": e.cls,
+                 "present": e.present}
+                for _, entries in groups for e in entries
+            ],
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    width = max((len(e.name) for _, entries in groups for e in entries),
+                default=0)
+    for i, (collection, entries) in enumerate(groups):
+        if i:
+            print()
+        print(f"{collection.base_dir}")
+        for e in entries:
+            line = f"  {e.cls:<9}  {e.name:<{width}}  {e.path}"
+            print(line if e.present else f"{line}  missing")
+    return 0
 
 
 def cmd_find(args: argparse.Namespace) -> int:

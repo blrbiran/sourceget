@@ -214,6 +214,29 @@ that is not there.
 
 `--json` prints one object instead; see [For AI agents](#for-ai-agents).
 
+### `sourceget list` (or `ls`)
+
+Lists every Tracked and Untracked repository with its absolute path, grouped
+by base dir:
+
+```console
+$ sourceget list
+/Users/you/code
+  tracked    ast-grep         /Users/you/code/ast-grep
+  untracked  my-side-project  /Users/you/code/my-side-project
+  tracked    tools/ripgrep    /Users/you/code/tools/ripgrep  missing
+```
+
+It is an inventory rather than a Lookup, so unlike `find` it shows an entry
+with nothing on disk too — marked `missing`, which for a Tracked entry just
+means not cloned yet. Ignored is never listed. No git is run, so it is
+instant. Exit `0` whatever is missing; `2` for an unusable Registry.
+
+| | |
+|---|---|
+| `--json` | one object: `{"repos": [{name, path, base_dir, class, present}]}`, flat across base dirs |
+| `-c PATH`, `--config PATH` | use this Registry |
+
 ### `sourceget scan`
 
 Asks about every repository under any base dir that the Registry does not
@@ -266,7 +289,7 @@ stdout and stderr carries what.
 | Code | Meaning |
 |---|---|
 | `0` | success — synced, every query answered, or nothing left unclassified |
-| `1` | `find`: at least one query matched nothing. `scan`: something is still unclassified. `sync`: at least one repository failed. |
+| `1` | `find`: at least one query matched nothing. `list` never exits 1. `scan`: something is still unclassified. `sync`: at least one repository failed. |
 | `2` | unusable input: a missing or malformed Registry, an empty query, a pattern matching nothing, or a command line that cannot be parsed |
 | `130` | interrupted; `scan` wrote nothing |
 
@@ -366,7 +389,9 @@ the disk, and swaps the file in atomically.
 
 ## For AI agents
 
-Both machine-readable modes are non-interactive and never touch stdin.
+Every machine-readable mode is non-interactive and never touches stdin.
+`list --json` is the whole inventory in the same flat shape as `find --json`'s
+hits, with `present` saying whether each one is on disk.
 
 **`sourceget find <query> ... --json`** — exit `0` when every query was
 answered, `1` when any matched nothing:
