@@ -4,8 +4,10 @@
 
 1. `sourceget` is built, tested and installed at `~/.local/bin/sourceget`; it
    answers from `~/.sourceget/repos.json`. Nothing is blocked.
-2. Read [`README.md`](../../README.md) — the contract for all four commands.
-   Then [`CONTEXT.md`](../../CONTEXT.md) (glossary) and [`docs/adr/`](../adr/).
+2. Read [`README.md`](../../README.md) — the contract for all five commands
+   (`sync`, `find`, `list`/`ls`, `scan`, `help`). Then
+   [`CONTEXT.md`](../../CONTEXT.md) (glossary) and [`docs/adr/`](../adr/) (six
+   decisions).
 3. `python3 -m pytest test_sourceget.py -q` must stay green before any commit.
 4. **Never write `~/.sourceget/repos.json`.** Copy it and point `-c` at the copy.
 5. **Never run `git push`.** That is the owner's step, and they do it promptly.
@@ -25,31 +27,31 @@
 
 | | |
 |---|---|
-| Code | `sourceget.py`, one file, stdlib only, Python 3.9 floor. Commands: `sync` / `find` / `scan` / `help`. |
+| Code | `sourceget.py`, one file, stdlib only, Python 3.9 floor. Commands: `sync` / `find` / `list` (alias `ls`) / `scan` / `help`. |
 | Tests | `test_sourceget.py`. They build registries in `tmp_path` and never read the real one. Count changes as work lands — run them rather than trusting a number written here. |
-| Docs | `README.md` (commands, exit codes, registry format, an agent section), `CONTEXT.md` (glossary), `docs/adr/` (four decisions). |
-| Install | `install.sh`, idempotent; links both `sourceget` and `srcget`. Refuses to replace a symlink or file it did not create — fatally for the canonical name, as a note for the short one — and never touches an existing Registry. |
-| Registry | `~/.sourceget/repos.json`, roughly 50 Tracked plus a handful of Untracked and one Ignored; `base_dir` is `~/code/skills` as authored. Re-derive counts with `scan --json` against a copy rather than quoting this row. |
-| Tree | 0 unclassified. A handful of Tracked entries are stale — not cloned yet, which is normal and keeps `scan --json` at exit 0. |
+| Docs | `README.md` (commands, exit codes, registry format, an agent section), `CONTEXT.md` (glossary), `docs/adr/` (six decisions). |
+| Install | `install.sh`, idempotent; links both `sourceget` and `srcget`, and writes a new Registry in the Collections form. Refuses to replace a symlink or file it did not create, and never touches an existing Registry. |
+| Registry | `~/.sourceget/repos.json`, still in the **old single-`base_dir` form** on disk (`~/code/skills`). It is read as one Collection and will be rewritten in the new form by the next `scan` that records an answer or `sync` that fills a blank URL — see ADR-0005 and Open item 1. Re-derive counts with `list --json` / `scan --json` against a copy. |
+| Tree | 0 unclassified. A couple of entries are stale, which keeps `scan --json` at exit 0. |
 
-## What the 2026-08-05 session added
+## What the 2026-10-21 session added
 
-Four features, one commit each, specified by grilling before any code was
-written. Read the commit messages for the reasoning — none of it is repeated
-here. Find them with `git log --oneline -5 -- sourceget.py install.sh`; the
-subjects begin "Install a short name", "Say which repositories are still
-running", "Ask for several repositories at once", "Recognise a repository that
-moved".
+Five changes, one commit each, specified by grilling before any code was
+written. Find them with `git log --oneline -6 -- sourceget.py`; the subjects
+begin "Let one Registry hold several base dirs", "Let a Collection name
+directories", "Add list (and ls)", "Rank repositories by how actively", "Keep
+find's paths first".
 
 | | |
 |---|---|
-| `srcget` | A second symlink. Same program, same `prog` in help, so one canonical name survives in every message. |
-| sync's live line | Names what is still running, redrawn in place. stderr, terminal only. |
-| Several names at once | `find a b c` and `sync a b c`, each name resolved on its own. Exit codes tightened; `find --json` grew `unmatched` and per-hit attribution. |
-| Relocation | A moved repository is offered as a move rather than duplicated. [ADR-0004](../adr/0004-a-moved-repository-is-offered-as-a-move.md). |
+| Collections | `{"collections": {"~/code": {tracked_repos, untracked_repos, ignored_repos, ignored_dirs}}}`. Identity is Collection + relative path; every Lookup asks every Collection. [ADR-0005](../adr/0005-a-registry-holds-several-collections.md). |
+| `ignored_dirs` | Per Collection; the walk does not descend into them. Silences `scan` and `sync`'s drift line only — classified entries beneath still work. [ADR-0006](../adr/0006-an-ignored-dir-silences-the-walk-only.md). |
+| `list` / `ls` | Tracked + Untracked inventory, missing entries marked, grouped by Collection; `--json` is flat. No git. |
+| `list --heat` | 7d / 30d commits, a 14-day-half-life heat index, a 12-week heatmap, ranked across all Collections. Local `git log HEAD` only. |
+| `find` output | stdout flushed before stderr notes; the "N matches" note is gone. Answers an agent's complaint about merged streams. |
 
-A fifth request — detect an archived upstream — was closed with no code by the
-owner's decision. See Open items.
+The sync timeout was reviewed and **left at 600s per git command** by the
+owner's decision.
 
 ## Decisions already settled
 
@@ -65,26 +67,44 @@ table is only a map to it.
 | A closed stdin is treated exactly like Ctrl-C: nothing is written | `ask()` |
 | `scan` exit 1 means "still unclassified" in both modes; a failed write is 2 | `sourceget help scan` |
 | The drift line goes to stdout, with the rest of the progress report | `sourceget help sync` |
-| `Registry.base_dir_raw` keeps `~` unexpanded so a rewrite does not pin the file to one machine | dataclass comment, test |
+| Base dirs keep `~` unexpanded so a rewrite does not pin the file to one machine | `Collection` dataclass, test |
 | Writes use a `.bak` **and** an atomic replace | `write_registry` docstring |
-| A directory in two classes, a duplicate in one, or the old `repos` schema all exit 2 | `load_registry`, tests |
-| `find --json`'s `name` is the identity relative to `base_dir` | README, tests |
-| Registry order is alphabetical, case-insensitive, imposed on read **and** write | `sort_key` docstring, CONTEXT.md |
+| A directory in two classes, a duplicate in one, or the old `repos` schema all exit 2 | `load_collection`, tests |
+| `find --json`'s `name` is the identity relative to its `base_dir`, which is reported beside it | README, ADR-0005, tests |
+| Registry order is alphabetical, case-insensitive, imposed on read **and** write — classes, `ignored_dirs` and Collections alike | `sort_key` docstring, CONTEXT.md |
 | `find`/`sync` match exactly first, then fall back to fuzzy and announce it | [ADR-0003](../adr/0003-lookup-matches-exactly-and-announces-a-fallback.md) |
 | An exact hit suppresses everything merely similar — it does not merely outrank it | `find_repos` docstring, tests |
-| Exact means the whole identity or its trailing segments, on a segment boundary | `rank()` docstring, CONTEXT.md |
-| `exact` is false under `--fuzzy` too: the field says which stage answered, not how good the hit looks | ADR-0003, tests |
-| `find '*'` survives as a fallback rather than as a special case | ADR-0003, tests |
-| A fallback note goes to stderr for `find`, stdout for `sync` (where the progress report lives) | `cmd_sync`, README |
-| `find` and `sync` take several names, each resolved on its own; one exact hit never cancels another's fallback | [ADR-0003](../adr/0003-lookup-matches-exactly-and-announces-a-fallback.md), "Amended" |
-| Every name must be answered: `find` exits 1 on any miss, `sync` exits 2 before touching anything | ADR-0003 "Amended", tests |
-| The "no match" note is printed only when more than one name was asked | `cmd_find` comment, ADR-0003 |
-| A Relocation is proved by the origin URL, never by a matching name, and only when it is unambiguous | [ADR-0004](../adr/0004-a-moved-repository-is-offered-as-a-move.md) |
-| `scan` asks before moving an entry; `sync` skips a moved-looking entry rather than cloning it back | ADR-0004 |
-| An unconfirmed move stays listed as unclassified *and* stale in `scan --json` | ADR-0004, tests |
-| Ignored is never a Relocation candidate — a bare list keeps no URL | `find_relocations` docstring, ADR-0004 |
+| `find` and `sync` take several names, each resolved on its own; every name must be answered | ADR-0003 "Amended", tests |
+| A Relocation is proved by the origin URL only, and may cross Collections | [ADR-0004](../adr/0004-a-moved-repository-is-offered-as-a-move.md), ADR-0005 |
 | The sync status line is stderr-and-terminal-only; stdout keeps its contract | `Live` docstring, README |
 | Upstream "archived" is deliberately not detected | Open items |
+| Top-level key is `collections`, not `base_dirs` or `trees` | ADR-0005 |
+| The old single-`base_dir` form is read forever, and replaced on the next write — never rewritten just to migrate | ADR-0005 |
+| Overlapping base dirs exit 2 | ADR-0005, tests |
+| `scan --json` is always `{"collections": [...]}`, whatever the count | ADR-0005, README |
+| `sync` progress lines never carry a base-dir prefix; `scan` prompts do when there are several Collections | ADR-0005 |
+| `ignored_dirs` never makes a classified entry an error or stale | ADR-0006, tests |
+| `list` never shows Ignored; there is no `--all` | `sourceget help list` |
+| Heat: rolling windows, HEAD only, half-life 14d over 90d, `--heat` both shows and sorts, `--json` carries heat only with `--heat` | CONTEXT.md "Heat", commit message, tests |
+| No `--paths` flag on `find`; stdout already is only paths | commit message |
+| Sync timeout stays 600s per git command | this file |
+
+## Choices made without the owner, for review
+
+The owner asked for the work to run through and be reviewed at the end. These
+were not grilled; each is the recommendation that was applied. Reverse any of
+them with a small commit.
+
+- `list --json` is one flat array with `base_dir` per entry (like
+  `find --json`), not nested per Collection.
+- `list --heat` text output is one ranking across Collections, not grouped.
+- Heat uses committer time (`%ct`), i.e. when a commit landed on the branch.
+- Heatmap: `·` for a zero week; bars scaled to the busiest week in the whole
+  table so rows compare.
+- A checkout with no readable history shows `?` (reason on stderr), ranked
+  after readable ones and before missing ones.
+- An entry in `ignored_dirs` that is itself a repository is not reported
+  either; duplicates inside `ignored_dirs` exit 2.
 
 ## Landmines
 
@@ -96,20 +116,31 @@ table is only a map to it.
   `repos.json.*`. The "no version history" line in `README.md` and ADR-0002
   states the design intent, not the state of this machine. Still never point a
   test, a script or an interactive `scan` at the real file — copy it, use `-c`.
-  A `git checkout` there is a real undo, which is what would make a one-off
-  normalising rewrite safe if the owner ever asks for one.
+  On 2026-10-21 that repository already had an uncommitted change to
+  `repos.json` (nine added lines, dated before this session's work). It is the
+  owner's; leave it alone.
 - **The public origin, and a fast pusher.** Assume anything committed is public
   within minutes. Before committing, grep the added lines for real registry
-  entry names and for `/Users/<name>/...` absolute paths; an absolute home path
-  slipped into this very file once and had to be caught before it was pushed.
-  Verify with `git grep -il <name>` over tracked files and `git log --all -S<name>`.
+  entry names and for `/Users/<name>/...` absolute paths. Verify with
+  `git grep -il <name>` over tracked files and `git log --all -S<name>`. A name
+  already present in tracked files at HEAD (`ccloop`, `ast-grep`, ...) is
+  already public.
 - **The tests never run git.** `make_repo()` creates a bare `.git` *directory*,
   nothing more, so anything that shells out returns failure. Code reading a
-  remote must be stubbed: there is a `no_git_calls` fixture, and
-  `origin_is(monkeypatch, url)` for the relocation tests. `replies(monkeypatch,
-  ...)` feeds `scan`'s prompts and fails the test — rather than hanging — if
-  more questions are asked than answers given. Writing a test that quietly
-  depends on a real git binary is the easiest way to make this suite flaky.
+  remote or history must be stubbed: `no_git_calls`, `origin_is(monkeypatch,
+  url)` for relocations, `history(monkeypatch, {...})` for heat. `replies(...)`
+  feeds `scan`'s prompts and fails rather than hangs when it runs out. The one
+  subprocess in the suite runs `sourceget.py` itself (to test stream order),
+  never git.
+- **Stale is not "absent from the walk".** Since `ignored_dirs`, the walk
+  skips some directories, so `find_drift` exempts entries beneath one whose
+  checkout exists. Any new code deciding what is stale must keep that.
+- **Two Collections may hold the same identity.** Anything keyed by name
+  alone collides; key by path, as `find_all` and `Live` (via `key=repo.path`)
+  do. `sync`'s progress lines show bare names by the owner's choice, so two
+  same-named repositories read alike there — accepted, not a bug.
+- **`run_git` folds stderr into stdout.** Parse its output defensively, as
+  `heat_of` does (digits only); a warning can arrive with exit 0.
 - **Python 3.9.** `from __future__ import annotations` is what keeps the
   `str | None` hints working; `Path.is_relative_to` is the newest API used.
 - **Interactive `rm` alias.** In this shell `rm` prompts and, with no stdin,
@@ -118,51 +149,35 @@ table is only a map to it.
 
 ## Open items
 
-1. **Open, by the owner's decision: the real Registry is not sorted on disk.**
-   The code sorts on load and on write, so `find` and `sync` already behave as
-   though it were, and the file will normalise itself the next time anything
-   writes it. But nothing writes it unprompted: with 0 unclassified, `scan`
-   returns early without writing, and `sync` only writes when it discovers a
-   blank remote URL. The owner was asked during the 2026-08-03 session and
-   chose to leave the file alone. If that changes, the safe move is one
-   `load_registry` + `write_registry` pass over it, after confirming
-   `cd ~/.sourceget && git status --short` is empty — so the diff is reviewable
-   and `git checkout` is a full undo.
-2. **Closed by decision, not by work: upstream archiving.** The owner was
-   asked on 2026-08-05 what should happen when a Tracked repository's upstream
-   is archived, and chose to do nothing. Do not reopen it without them. The
-   reasoning: git has no notion of archived, so an archived repository clones
-   and pulls exactly as before and `sync` never fails on it; detecting the
-   state needs a per-host platform API, a token and a network call, which
-   contradicts "one file, no dependencies"; and the only action worth taking
-   afterwards — stop syncing it, keep it findable — is already what Untracked
-   means. What is genuinely missing is a way to *reclassify* an entry that is
-   already classified (`scan` only asks about ones it does not know), so today
-   that is a hand-edit of `repos.json`. It was judged too small to reverse
-   later to be worth an ADR.
+1. **Open, by the owner's decision: the real Registry is not rewritten
+   unprompted.** It is still unsorted and still in the old single-`base_dir`
+   form. Both normalise on the next write, and the code already behaves as
+   though they had. If the owner ever wants it done now: confirm
+   `cd ~/.sourceget && git status --short` is empty first (it was not on
+   2026-10-21), then one `load_registry` + `write_registry` pass, so the diff
+   is reviewable and `git checkout` is a full undo.
+2. **Closed by decision, not by work: upstream archiving.** The owner chose on
+   2026-08-05 to do nothing when a Tracked repository's upstream is archived.
+   Do not reopen it without them: detection needs a per-host API, a token and
+   a network call, contradicting "one file, no dependencies", and the only
+   action worth taking — stop syncing, keep findable — is already what
+   Untracked means. Reclassifying an already-classified entry is still a
+   hand-edit of `repos.json`.
 3. **Pre-existing lint.** `die()` is annotated `-> "typing.NoReturn"` with a
-   `# noqa: F821` and no `typing` import. Harmless under
-   `from __future__ import annotations`; left alone as it predates this work.
-
-Two earlier open items are closed and need no further action: the "mysterious"
-pushes were the owner pushing by hand, and the owner's real interactive `scan`
-exercised the `.bak`-plus-atomic-replace write path end to end.
+   `# noqa: F821` and no `typing` import. Harmless; left alone.
 
 ## Suggested skills
 
 - `mattpocock-skills:grilling` with `mattpocock-skills:domain-modeling` — how
-  the 2026-08-03 and 2026-08-05 changes were specified, and the expected way in.
-  Requirements here reliably collide with decisions already recorded in tests,
-  ADRs and commit messages; surfacing the collision *before* coding is what
-  this project expects. Two of the five requests in the 2026-08-05 session
-  changed shape once the collision was named, and one turned out to need no
-  code at all.
-- `superpowers:test-driven-development` — every behaviour above has a test that
-  states *why* it matters, not just what it does. Match that.
-- `superpowers:verification-before-completion` — the standard here is evidence
+  every change here was specified. Requirements reliably collide with
+  decisions already recorded in tests, ADRs and commit messages; surfacing the
+  collision *before* coding is what this project expects.
+- `superpowers:test-driven-development` — every behaviour has a test that
+  states *why* it matters. Match that, and check a new test fails without the
+  change (the stream-order test was checked that way).
+- `superpowers:verification-before-completion` — the standard is evidence
   (exit codes, counts, diffs), not "should work".
-- `ecc:python-reviewer` or `mattpocock-skills:code-review` before any commit
-  that changes behaviour.
+- `ecc:python-reviewer` before any commit that changes behaviour.
 
 The project's own `CLAUDE.md` applies — in particular surgical changes, matching
 existing conventions, and failing loud rather than quietly narrowing scope.
