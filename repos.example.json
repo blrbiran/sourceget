@@ -1,19 +1,31 @@
 {
-  "base_dir": "~/code",
+  "collections": {
+    "~/code": {
+      "tracked_repos": {
+        "ast-grep":                "git@github.com:ast-grep/ast-grep.git",
+        "loop/ralph-orchestrator": "git@github.com:mikeyobrien/ralph-orchestrator.git",
+        "superpowers":             "https://github.com/obra/superpowers.git"
+      },
 
-  "tracked_repos": {
-    "ast-grep":              "git@github.com:ast-grep/ast-grep.git",
-    "loop/ralph-orchestrator": "git@github.com:mikeyobrien/ralph-orchestrator.git",
-    "superpowers":           "https://github.com/obra/superpowers.git"
-  },
+      "untracked_repos": {
+        "my-side-project":         "git@github.com:me/my-side-project.git",
+        "sourceget":               "git@github.com:blrbiran/sourceget.git"
+      },
 
-  "untracked_repos": {
-    "my-side-project":       "git@github.com:me/my-side-project.git",
-    "sourceget":             "git@github.com:blrbiran/sourceget.git"
-  },
+      "ignored_repos": [
+        "temp",
+        "scratch/spike-2026-07"
+      ]
+    },
 
-  "ignored_repos": [
-    "temp",
-    "scratch/spike-2026-07"
-  ]
+    "~/work": {
+      "tracked_repos": {},
+
+      "untracked_repos": {
+        "team-service":            "git@github.com:example/team-service.git"
+      },
+
+      "ignored_repos": []
+    }
+  }
 }

@@ -30,6 +30,13 @@ def write_raw(tmp_path: Path, text: str) -> Path:
     return path
 
 
+def load_one(path: Path) -> "sourceget.Collection":
+    """The only Collection of a Registry that declares one."""
+    registry = sourceget.load_registry(path)
+    assert len(registry.collections) == 1
+    return registry.collections[0]
+
+
 def refuses(path: Path) -> str:
     """Assert load_registry exits 2, and hand back the message it printed."""
     with pytest.raises(SystemExit) as exc:
@@ -52,7 +59,7 @@ def test_the_three_classes_stay_apart(tmp_path):
         "untracked_repos": {"c": "git@example.com:c.git"},
         "ignored_repos": ["scratch"],
     })
-    reg = sourceget.load_registry(path)
+    reg = load_one(path)
     assert reg.tracked == {"a": "git@example.com:a.git", "sub/b": ""}
     assert reg.untracked == {"c": "git@example.com:c.git"}
     assert reg.ignored == ["scratch"]
@@ -68,7 +75,7 @@ def test_a_hand_edited_unsorted_registry_is_normalised(tmp_path):
         "untracked_repos": {"y": "", "b": ""},
         "ignored_repos": ["scratch", "aaa"],
     })
-    registry = sourceget.load_registry(path)
+    registry = load_one(path)
     assert list(registry.tracked) == ["a", "m", "z"]
     assert list(registry.untracked) == ["b", "y"]
     assert registry.ignored == ["aaa", "scratch"]
@@ -82,7 +89,7 @@ def test_sorting_ignores_case(tmp_path):
         "base_dir": str(tmp_path),
         "tracked_repos": {"Zed": "", "ast-grep": "", "ECC": ""},
     })
-    assert list(sourceget.load_registry(path).tracked) == [
+    assert list(load_one(path).tracked) == [
         "ast-grep", "ECC", "Zed"]
 
 
@@ -90,7 +97,7 @@ def test_base_dir_is_expanded_and_absolute(tmp_path):
     """Every Repository identity is relative to Base Dir; find returns absolute
     paths, so Base Dir has to be absolute before anything is joined to it."""
     path = write(tmp_path, {"base_dir": "~/code", "tracked_repos": {}})
-    base = sourceget.load_registry(path).base_dir
+    base = load_one(path).base_dir
     assert base.is_absolute()
     assert base == Path.home().resolve() / "code"
 
@@ -99,7 +106,7 @@ def test_absent_classes_default_to_empty(tmp_path):
     """A freshly initialised registry names only base_dir. That is a valid
     empty registry, not a broken file."""
     path = write(tmp_path, {"base_dir": str(tmp_path)})
-    reg = sourceget.load_registry(path)
+    reg = load_one(path)
     assert (reg.tracked, reg.untracked, reg.ignored) == ({}, {}, [])
 
 
@@ -110,7 +117,7 @@ def test_null_remote_becomes_empty_string(tmp_path):
         "base_dir": str(tmp_path),
         "tracked_repos": {"a": None, "b": "  git@example.com:b.git  "},
     })
-    reg = sourceget.load_registry(path)
+    reg = load_one(path)
     assert reg.tracked == {"a": "", "b": "git@example.com:b.git"}
 
 
@@ -128,7 +135,7 @@ def test_a_missing_registry_says_how_to_create_one(tmp_path, capsys):
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert "nope.json" in err
-    assert "base_dir" in err  # the init snippet, not just a bare complaint
+    assert "collections" in err  # the init snippet, not just a bare complaint
 
 
 def test_the_old_single_list_schema_is_refused(tmp_path, capsys):
@@ -260,14 +267,15 @@ def make_registry(tmp_path, **overrides) -> sourceget.Registry:
         ignored=["scratch"],
     )
     fields.update(overrides)
-    return sourceget.Registry(**fields)
+    return sourceget.Registry(collections=[sourceget.Collection(**fields)])
 
 
 def value_columns(text: str, class_key: str) -> list[int]:
     """Column at which each value starts inside one class block."""
     lines = text.splitlines()
-    start = lines.index(f'  "{class_key}": {{') + 1
-    end = next(i for i in range(start, len(lines)) if lines[i].startswith("  }"))
+    start = lines.index(f'      "{class_key}": {{') + 1
+    end = next(i for i in range(start, len(lines))
+               if lines[i].startswith("      }"))
     return [line.index('"', line.index(":") + 1) for line in lines[start:end]]
 
 
@@ -304,7 +312,7 @@ def test_base_dir_is_written_as_authored(tmp_path):
     path = tmp_path / "repos.json"
     sourceget.write_registry(path, make_registry(
         tmp_path, base_dir=Path.home() / "code", base_dir_raw="~/code"))
-    assert '"base_dir": "~/code"' in path.read_text(encoding="utf-8")
+    assert '"~/code": {' in path.read_text(encoding="utf-8")
 
 
 def test_every_class_is_written_alphabetically(tmp_path):
@@ -329,12 +337,11 @@ def test_a_writer_that_lost_the_sort_is_refused(tmp_path):
     path = tmp_path / "repos.json"
     original = '{"base_dir": "/old"}'
     path.write_text(original, encoding="utf-8")
-    monkeypatch_text = json.dumps({
-        "base_dir": str(tmp_path),
+    monkeypatch_text = json.dumps({"collections": {str(tmp_path): {
         "tracked_repos": {"z": "", "a": ""},
         "untracked_repos": {},
         "ignored_repos": [],
-    })
+    }}})
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(sourceget, "dump_registry", lambda reg: monkeypatch_text)
         with pytest.raises(ValueError):
@@ -539,22 +546,22 @@ def test_match_and_rank_cannot_drift(fuzzy, case_sensitive):
 
 def test_sync_selection_is_case_insensitive():
     """The behavioural half of the rename: `sync ecc` starts matching ECC."""
-    repos = [sourceget.Repo(index=0, dir="ECC", remote=""),
-             sourceget.Repo(index=1, dir="other", remote="")]
+    repos = [sourceget.Repo(index=0, dir="ECC", remote="", base_dir=Path()),
+             sourceget.Repo(index=1, dir="other", remote="", base_dir=Path())]
     assert [r.dir for r in sourceget.select(repos, ["ecc"])[0]] == ["ECC"]
 
 
 def test_sync_with_no_pattern_selects_everything():
-    repos = [sourceget.Repo(index=0, dir="a", remote=""),
-             sourceget.Repo(index=1, dir="b", remote="")]
+    repos = [sourceget.Repo(index=0, dir="a", remote="", base_dir=Path()),
+             sourceget.Repo(index=1, dir="b", remote="", base_dir=Path())]
     assert sourceget.select(repos, [])[0] == repos
 
 
 def test_sync_selects_exactly_before_falling_back():
     """`sync ccloop` with both ccloop and ccloop-extra present used to pull
     both. Naming one repository should sync that one."""
-    repos = [sourceget.Repo(index=0, dir="ccloop", remote=""),
-             sourceget.Repo(index=1, dir="ccloop-extra", remote="")]
+    repos = [sourceget.Repo(index=0, dir="ccloop", remote="", base_dir=Path()),
+             sourceget.Repo(index=1, dir="ccloop-extra", remote="", base_dir=Path())]
     chosen, unmatched, fell_back = sourceget.select(repos, ["ccloop"])
     assert ([r.dir for r in chosen], unmatched, fell_back) == (
         ["ccloop"], [], [])
@@ -563,9 +570,9 @@ def test_sync_selects_exactly_before_falling_back():
 def test_sync_still_selects_a_whole_subtree_by_falling_back():
     """`sync loop` matches no repository exactly, so it falls back — which is
     what keeps the habit of pulling everything under loop/ working."""
-    repos = [sourceget.Repo(index=0, dir="loop/a", remote=""),
-             sourceget.Repo(index=1, dir="loop/b", remote=""),
-             sourceget.Repo(index=2, dir="other", remote="")]
+    repos = [sourceget.Repo(index=0, dir="loop/a", remote="", base_dir=Path()),
+             sourceget.Repo(index=1, dir="loop/b", remote="", base_dir=Path()),
+             sourceget.Repo(index=2, dir="other", remote="", base_dir=Path())]
     chosen, unmatched, fell_back = sourceget.select(repos, ["loop"])
     assert ([r.dir for r in chosen], unmatched, fell_back) == (
         ["loop/a", "loop/b"], [], ["loop"])
@@ -901,21 +908,21 @@ def test_a_directory_that_cannot_be_read_is_reported(tmp_path, capsys):
 def test_a_registry_that_matches_the_disk_has_no_drift(tmp_path):
     registry = make_registry(tmp_path, tracked={"a": ""}, untracked={"b": ""},
                              ignored=["c"])
-    assert sourceget.find_drift(registry, ["a", "b", "c"]) == sourceget.Drift([], [])
+    assert sourceget.find_drift(registry.collections[0], ["a", "b", "c"]) == sourceget.Drift([], [])
 
 
 def test_a_repository_in_no_class_is_unclassified(tmp_path):
     """Drift in the disk-has-it direction. find cannot answer for it, so it
     has to be surfaced by every command that walks the tree."""
     registry = make_registry(tmp_path, tracked={"a": ""}, untracked={}, ignored=[])
-    assert sourceget.find_drift(registry, ["a", "new"]).unclassified == ["new"]
+    assert sourceget.find_drift(registry.collections[0], ["a", "new"]).unclassified == ["new"]
 
 
 def test_an_ignored_repository_is_classified(tmp_path):
     """Ignored means "never findable", not "not yet decided". Asking about it
     again on every run would make the class useless."""
     registry = make_registry(tmp_path, tracked={}, untracked={}, ignored=["scratch"])
-    assert sourceget.find_drift(registry, ["scratch"]).unclassified == []
+    assert sourceget.find_drift(registry.collections[0], ["scratch"]).unclassified == []
 
 
 def test_an_entry_with_nothing_on_disk_is_stale(tmp_path):
@@ -923,7 +930,7 @@ def test_an_entry_with_nothing_on_disk_is_stale(tmp_path):
     yet cloned, a dead entry for an untracked or ignored one."""
     registry = make_registry(tmp_path, tracked={"cloned": "", "not-yet": ""},
                              untracked={"gone": ""}, ignored=[])
-    assert sourceget.find_drift(registry, ["cloned"]).stale == ["not-yet", "gone"]
+    assert sourceget.find_drift(registry.collections[0], ["cloned"]).stale == ["not-yet", "gone"]
 
 
 # --------------------------------------------------------------------------
@@ -1005,14 +1012,14 @@ def test_scan_json_reports_what_nobody_has_classified(tmp_path, capsys):
     make_repo(tmp_path / "base", "stranger")
     code, out, _ = scan_run(capsys, config, "--json")
     assert code == 1
-    assert json.loads(out)["unclassified"] == ["stranger"]
+    assert json.loads(out)["collections"][0]["unclassified"] == ["stranger"]
 
 
 def test_scan_json_exits_0_on_a_clean_tree(tmp_path, capsys):
     config = registry_on_disk(tmp_path, tracked=["known"], as_repos=True)
     code, out, _ = scan_run(capsys, config, "--json")
     assert code == 0
-    assert json.loads(out)["unclassified"] == []
+    assert json.loads(out)["collections"][0]["unclassified"] == []
 
 
 def test_scan_json_says_which_class_a_stale_entry_was_in(tmp_path, capsys):
@@ -1021,7 +1028,7 @@ def test_scan_json_says_which_class_a_stale_entry_was_in(tmp_path, capsys):
     config = registry_on_disk(tmp_path, tracked=["not-yet"], untracked=["dead"],
                               missing=["not-yet", "dead"], as_repos=True)
     code, out, _ = scan_run(capsys, config, "--json")
-    assert json.loads(out)["stale"] == [
+    assert json.loads(out)["collections"][0]["stale"] == [
         {"name": "not-yet", "class": "tracked"},
         {"name": "dead", "class": "untracked"},
     ]
@@ -1053,7 +1060,7 @@ def test_each_answer_lands_in_its_class(tmp_path, capsys, monkeypatch, no_git_ca
         make_repo(tmp_path / "base", name)
     replies(monkeypatch, "u", "t", "i")  # asked in disk order: junk, mine, theirs
     code, _, _ = scan_run(capsys, config)
-    registry = sourceget.load_registry(config)
+    registry = load_one(config)
     assert code == 0
     assert registry.untracked == {"junk": "git@example.com:junk.git"}
     assert registry.tracked == {"mine": "git@example.com:mine.git"}
@@ -1066,7 +1073,7 @@ def test_ignored_is_recorded_without_a_url(tmp_path, capsys, monkeypatch, no_git
     make_repo(tmp_path / "base", "scratch")
     replies(monkeypatch, "i")
     scan_run(capsys, config)
-    assert json.loads(config.read_text(encoding="utf-8"))["ignored_repos"] == ["scratch"]
+    assert load_one(config).ignored == ["scratch"]
 
 
 def test_skip_leaves_the_question_open(tmp_path, capsys, monkeypatch, no_git_calls):
@@ -1075,7 +1082,7 @@ def test_skip_leaves_the_question_open(tmp_path, capsys, monkeypatch, no_git_cal
     make_repo(tmp_path / "base", "undecided")
     replies(monkeypatch, "s")
     code, _, _ = scan_run(capsys, config)
-    registry = sourceget.load_registry(config)
+    registry = load_one(config)
     assert code == 1  # still unclassified
     assert (registry.tracked, registry.untracked, registry.ignored) == ({}, {}, [])
 
@@ -1085,7 +1092,7 @@ def test_an_unreadable_answer_is_asked_again(tmp_path, capsys, monkeypatch, no_g
     make_repo(tmp_path / "base", "one")
     replies(monkeypatch, "yes please", "", "t")
     scan_run(capsys, config)
-    assert list(sourceget.load_registry(config).tracked) == ["one"]
+    assert list(load_one(config).tracked) == ["one"]
 
 
 def test_an_interrupted_scan_writes_nothing(tmp_path, capsys, monkeypatch, no_git_calls):
@@ -1118,7 +1125,7 @@ def test_sourceget_itself_is_never_asked_about(tmp_path, capsys, monkeypatch, no
     monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted"))
     code, out, _ = scan_run(capsys, config)
     assert code == 0
-    assert list(sourceget.load_registry(config).untracked) == ["sourceget"]
+    assert list(load_one(config).untracked) == ["sourceget"]
     assert "sourceget" in out  # a notice, not a silent decision
 
 
@@ -1310,9 +1317,9 @@ def test_sync_refuses_before_touching_anything_when_a_pattern_misses(
 def test_sync_falls_back_per_pattern():
     """`sync ccloop loop` has to sync ccloop exactly and still pull all of
     loop/. One pattern naming a repository cannot cancel another's fallback."""
-    repos = [sourceget.Repo(index=0, dir="ccloop", remote=""),
-             sourceget.Repo(index=1, dir="loop/a", remote=""),
-             sourceget.Repo(index=2, dir="loop/b", remote="")]
+    repos = [sourceget.Repo(index=0, dir="ccloop", remote="", base_dir=Path()),
+             sourceget.Repo(index=1, dir="loop/a", remote="", base_dir=Path()),
+             sourceget.Repo(index=2, dir="loop/b", remote="", base_dir=Path())]
     chosen, unmatched, fell_back = sourceget.select(repos, ["ccloop", "loop"])
     assert [r.dir for r in chosen] == ["ccloop", "loop/a", "loop/b"]
     assert (unmatched, fell_back) == ([], ["loop"])
@@ -1324,9 +1331,9 @@ def test_sync_falls_back_per_pattern():
 
 
 def drift_of(config):
-    registry = sourceget.load_registry(config)
+    registry = load_one(config)
     on_disk = sourceget.walk_repositories(registry.base_dir)
-    return registry, sourceget.find_drift(registry, on_disk)
+    return [(registry, sourceget.find_drift(registry, on_disk))]
 
 
 def origin_is(monkeypatch, url):
@@ -1353,9 +1360,9 @@ def test_a_moved_repository_is_recognised_by_its_origin(tmp_path, monkeypatch):
                               as_repos=True)
     make_repo(tmp_path / "base", "tools/ccloop")
     origin_is(monkeypatch, "git@example.com:ccloop.git")
-    registry, drift = drift_of(config)
+    drifts = drift_of(config)
     assert [(m.old, m.new, m.cls)
-            for m in sourceget.find_relocations(registry, drift)] == [
+            for m in sourceget.find_relocations(drifts)] == [
         ("ccloop", "tools/ccloop", "tracked")]
 
 
@@ -1366,9 +1373,9 @@ def test_a_move_that_also_renames_is_still_a_move(tmp_path, monkeypatch):
                               missing=["loop/ccloop"], as_repos=True)
     make_repo(tmp_path / "base", "tools/renamed")
     origin_is(monkeypatch, "git@example.com:loop/ccloop.git")
-    registry, drift = drift_of(config)
+    drifts = drift_of(config)
     assert [(m.old, m.new)
-            for m in sourceget.find_relocations(registry, drift)] == [
+            for m in sourceget.find_relocations(drifts)] == [
         ("loop/ccloop", "tools/renamed")]
 
 
@@ -1379,8 +1386,8 @@ def test_two_entries_sharing_an_origin_are_left_alone(tmp_path, monkeypatch):
         "a": "git@example.com:same.git", "b": "git@example.com:same.git"})
     make_repo(tmp_path / "base", "new-home")
     origin_is(monkeypatch, "git@example.com:same.git")
-    registry, drift = drift_of(config)
-    assert sourceget.find_relocations(registry, drift) == []
+    drifts = drift_of(config)
+    assert sourceget.find_relocations(drifts) == []
 
 
 def test_an_ignored_entry_is_never_a_relocation(tmp_path, monkeypatch):
@@ -1392,16 +1399,16 @@ def test_an_ignored_entry_is_never_a_relocation(tmp_path, monkeypatch):
                               missing=["scratch"], as_repos=True)
     make_repo(tmp_path / "base", "moved-scratch")
     origin_is(monkeypatch, "git@example.com:scratch.git")
-    registry, drift = drift_of(config)
-    assert sourceget.find_relocations(registry, drift) == []
+    drifts = drift_of(config)
+    assert sourceget.find_relocations(drifts) == []
 
 
 def test_an_entry_with_no_url_is_no_evidence(tmp_path, monkeypatch):
     config = bare_registry(tmp_path, tracked={"gone": ""})
     make_repo(tmp_path / "base", "arrived")
     origin_is(monkeypatch, "git@example.com:gone.git")
-    registry, drift = drift_of(config)
-    assert sourceget.find_relocations(registry, drift) == []
+    drifts = drift_of(config)
+    assert sourceget.find_relocations(drifts) == []
 
 
 def test_confirming_a_move_rewrites_the_path_and_keeps_the_class(
@@ -1415,7 +1422,7 @@ def test_confirming_a_move_rewrites_the_path_and_keeps_the_class(
     origin_is(monkeypatch, "git@example.com:mine.git")
     replies(monkeypatch, "y")
     code, _, _ = scan_run(capsys, config)
-    registry = sourceget.load_registry(config)
+    registry = load_one(config)
     assert code == 0  # both halves of the drift resolved at once
     assert registry.untracked == {"projects/mine": "git@example.com:mine.git"}
     assert registry.tracked == {}
@@ -1433,7 +1440,7 @@ def test_declining_a_move_leaves_both_sides_alone(tmp_path, capsys,
     replies(monkeypatch, "n", "t")
     code, _, _ = scan_run(capsys, config)
     assert code == 0
-    assert set(sourceget.load_registry(config).tracked) == {
+    assert set(load_one(config).tracked) == {
         "ccloop", "tools/ccloop"}
 
 
@@ -1447,7 +1454,7 @@ def test_only_y_or_n_answers_the_move_question(tmp_path, capsys, monkeypatch):
     replies(monkeypatch, "yeah, probably", "yes")
     code, _, _ = scan_run(capsys, config)
     assert code == 0
-    assert set(sourceget.load_registry(config).tracked) == {"tools/ccloop"}
+    assert set(load_one(config).tracked) == {"tools/ccloop"}
 
 
 def test_nothing_is_written_when_the_move_question_is_interrupted(
@@ -1480,10 +1487,11 @@ def test_scan_json_reports_a_move_without_calling_the_tree_clean(
     make_repo(tmp_path / "base", "tools/ccloop")
     origin_is(monkeypatch, "git@example.com:ccloop.git")
     code, out, _ = scan_run(capsys, config, "--json")
-    payload = json.loads(out)
+    payload = json.loads(out)["collections"][0]
     assert code == 1
     assert payload["moved"] == [
-        {"from": "ccloop", "to": "tools/ccloop", "class": "tracked"}]
+        {"from": "ccloop", "to": "tools/ccloop", "class": "tracked",
+         "to_base_dir": str(tmp_path / "base")}]
     assert payload["unclassified"] == ["tools/ccloop"]
     assert payload["stale"] == [{"name": "ccloop", "class": "tracked"}]
 
@@ -1493,9 +1501,197 @@ def test_sync_will_not_clone_a_repository_that_moved(tmp_path):
     and the evidence of the move is gone for good - leaving two checkouts of
     one project, which is exactly what the detection exists to prevent. It
     refuses to act rather than repairing anything: the Registry is untouched."""
-    opts = sourceget.Options(base_dir=tmp_path, prefer=None, timeout=5,
-                             dry_run=False, moved={"old": "new"})
-    repo = sourceget.Repo(index=0, dir="old", remote="git@example.com:x.git")
+    opts = sourceget.Options(prefer=None, timeout=5, dry_run=False,
+                             moved={tmp_path / "old": "new"})
+    repo = sourceget.Repo(index=0, dir="old", remote="git@example.com:x.git",
+                          base_dir=tmp_path)
     res = sourceget.sync_repo(repo, opts)
     assert res.status == sourceget.SKIPPED
     assert "new" in res.detail
+
+
+# --------------------------------------------------------------------------
+# collections
+# --------------------------------------------------------------------------
+
+
+def two_collections(tmp_path, code=None, work=None):
+    """A Registry in the Collections form, over tmp/code and tmp/work.
+
+    Each argument maps a class key to its entries; every Tracked and Untracked
+    entry also exists on disk as a repository, so find can answer for it.
+    """
+    body = {}
+    for name, classes in (("code", code or {}), ("work", work or {})):
+        base = tmp_path / name
+        base.mkdir(exist_ok=True)
+        for key in ("tracked_repos", "untracked_repos"):
+            for identity in classes.get(key, {}):
+                make_repo(base, identity)
+        body[str(base)] = classes
+    return write(tmp_path, {"collections": body})
+
+
+def test_a_registry_can_hold_several_collections(tmp_path):
+    """Checkouts living under two roots used to need two Registries, and two
+    Registries silently coexisting is what ADR-0002 refuses. One Registry
+    holding both keeps every answer coming from one file."""
+    config = two_collections(
+        tmp_path,
+        code={"tracked_repos": {"a": "git@example.com:a.git"}},
+        work={"untracked_repos": {"b": "git@example.com:b.git"}})
+    registry = sourceget.load_registry(config)
+    assert [(c.base_dir, list(c.tracked), list(c.untracked))
+            for c in registry.collections] == [
+        (tmp_path / "code", ["a"], []), (tmp_path / "work", [], ["b"])]
+
+
+def test_the_single_base_dir_form_is_read_and_rewritten_as_collections(tmp_path):
+    """Every Registry in existence is in the old form, so refusing it would
+    break every install. It is read as one Collection, and the next write that
+    has a reason to happen replaces it - the backup keeping what was read."""
+    original = json.dumps({"base_dir": "~/code",
+                           "tracked_repos": {"a": "git@example.com:a.git"}})
+    path = write_raw(tmp_path, original)
+    registry = sourceget.load_registry(path)
+    sourceget.write_registry(path, registry)
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written == {"collections": {"~/code": {
+        "tracked_repos": {"a": "git@example.com:a.git"},
+        "untracked_repos": {}, "ignored_repos": []}}}
+    assert (tmp_path / "repos.json.bak").read_text(encoding="utf-8") == original
+    assert sourceget.load_registry(path) == registry
+
+
+def test_two_collections_survive_a_write_and_a_read(tmp_path):
+    config = two_collections(
+        tmp_path,
+        work={"tracked_repos": {"z": "", "b": ""}},
+        code={"ignored_repos": ["tmp"]})
+    registry = sourceget.load_registry(config)
+    sourceget.write_registry(config, registry)
+    assert sourceget.load_registry(config) == registry
+    text = config.read_text(encoding="utf-8")
+    # Registry Order applies to the Base Dirs too.
+    assert text.index(str(tmp_path / "code")) < text.index(str(tmp_path / "work"))
+
+
+@pytest.mark.parametrize("inner", ["code/skills", "code"])
+def test_overlapping_base_dirs_are_refused(tmp_path, inner):
+    """One directory under two Base Dirs would have two identities and be
+    walked twice - the same contradiction as a directory in two classes, and
+    refused for the same reason rather than resolved."""
+    refuses(write(tmp_path, {"collections": {
+        str(tmp_path / "code"): {},
+        str(tmp_path / inner) + "/": {},
+    }}))
+
+
+@pytest.mark.parametrize("stray", ["base_dir", "tracked_repos", "ignored_repos"])
+def test_entries_beside_collections_are_refused(tmp_path, stray):
+    """Two places to put an entry would mean two answers to where it is."""
+    refuses(write(tmp_path, {"collections": {str(tmp_path): {}},
+                             stray: [] if stray == "ignored_repos" else
+                             ({} if stray == "tracked_repos" else "~/x")}))
+
+
+@pytest.mark.parametrize("collections", [{}, [], "~/code"])
+def test_collections_must_name_at_least_one_base_dir(tmp_path, collections):
+    refuses(write(tmp_path, {"collections": collections}))
+
+
+def test_the_old_single_list_schema_is_refused_inside_a_collection(tmp_path):
+    refuses(write(tmp_path, {"collections": {str(tmp_path): {"repos": {}}}}))
+
+
+def test_one_identity_in_two_collections_is_two_repositories(tmp_path):
+    """Identity is a Collection and a path. Rejecting the pair as a duplicate
+    would forbid the very layout several Collections exist for."""
+    config = two_collections(tmp_path,
+                             code={"tracked_repos": {"ripgrep": ""}},
+                             work={"untracked_repos": {"ripgrep": ""}})
+    registry = sourceget.load_registry(config)
+    assert len(registry.collections) == 2
+
+
+def test_find_answers_from_every_collection(tmp_path, capsys):
+    """Two exact hits are two answers. Printing one would hand an agent half
+    of what is there and call it the whole."""
+    config = two_collections(tmp_path,
+                             code={"tracked_repos": {"ripgrep": ""}},
+                             work={"untracked_repos": {"tools/ripgrep": ""}})
+    code, out, _ = find(capsys, config, "ripgrep")
+    assert code == 0
+    assert out == [str(tmp_path / "code" / "ripgrep"),
+                   str(tmp_path / "work" / "tools" / "ripgrep")]
+
+
+def test_find_json_says_which_base_dir_a_name_is_relative_to(tmp_path, capsys):
+    """`name` stays relative, as every existing caller reads it; `base_dir`
+    beside it is what tells two hits of one name apart."""
+    config = two_collections(tmp_path,
+                             code={"tracked_repos": {"ripgrep": ""}},
+                             work={"tracked_repos": {"ripgrep": ""}})
+    _, out, _ = find(capsys, config, "ripgrep", "--json")
+    payload = json.loads("\n".join(out))
+    assert [(m["name"], m["base_dir"]) for m in payload["matches"]] == [
+        ("ripgrep", str(tmp_path / "code")), ("ripgrep", str(tmp_path / "work"))]
+
+
+def test_sync_covers_every_collection_without_prefixing_names(tmp_path, capsys):
+    """sync's progress lines stay bare names, by the owner's decision, while
+    the header says which Base Dirs the run covers."""
+    config = two_collections(tmp_path,
+                             code={"tracked_repos": {"a": ""}},
+                             work={"tracked_repos": {"b": ""}})
+    code, out, _ = sync_run(capsys, config)
+    assert code == 0
+    assert f"into {tmp_path / 'code'}, {tmp_path / 'work'} " in out
+    progress = [line for line in out.splitlines() if line.startswith("[")]
+    assert len(progress) == 2
+    assert all(str(tmp_path) not in line for line in progress)
+
+
+def test_scan_names_the_base_dir_when_there_are_several(
+        tmp_path, capsys, monkeypatch, no_git_calls):
+    """With two Collections, `stranger` alone does not say which one is being
+    asked about, and the answer is recorded in exactly one of them."""
+    config = two_collections(tmp_path, code={}, work={})
+    make_repo(tmp_path / "work", "stranger")
+    prompts = []
+
+    def answer(prompt=""):
+        prompts.append(prompt)
+        return "u"
+    monkeypatch.setattr("builtins.input", answer)
+    scan_run(capsys, config)
+    assert prompts[0].startswith(f"{tmp_path / 'work'}/stranger  ")
+    registry = sourceget.load_registry(config)
+    assert [list(c.untracked) for c in registry.collections] == [[], ["stranger"]]
+
+
+def test_a_move_between_collections_is_offered_and_carries_the_entry(
+        tmp_path, capsys, monkeypatch):
+    """The origin does not care which Base Dir a checkout sits under. Left
+    unpaired, sync would clone the old path back - the duplicate ADR-0004
+    exists to prevent - so the move is offered like any other, and a yes
+    carries class and URL into the other Collection."""
+    config = two_collections(tmp_path, work={})
+    write(tmp_path, {"collections": {
+        str(tmp_path / "code"): {"tracked_repos": {"x": "git@example.com:x.git"}},
+        str(tmp_path / "work"): {},
+    }})
+    make_repo(tmp_path / "work", "x")
+    origin_is(monkeypatch, "git@example.com:x.git")
+
+    code, out, _ = scan_run(capsys, config, "--json")
+    payload = json.loads(out)["collections"]
+    assert payload[0]["moved"] == [{"from": "x", "to": "x", "class": "tracked",
+                                    "to_base_dir": str(tmp_path / "work")}]
+    assert payload[1]["moved"] == []
+
+    replies(monkeypatch, "y")
+    scan_run(capsys, config)
+    registry = sourceget.load_registry(config)
+    assert [c.tracked for c in registry.collections] == [
+        {}, {"x": "git@example.com:x.git"}]

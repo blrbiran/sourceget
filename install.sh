@@ -81,13 +81,15 @@ else
     mkdir -p "$(dirname "$registry")"
     cat > "$registry" <<JSON
 {
-  "base_dir": "$base_dir",
+  "collections": {
+    "$base_dir": {
+      "tracked_repos": {},
 
-  "tracked_repos": {},
+      "untracked_repos": {},
 
-  "untracked_repos": {},
-
-  "ignored_repos": []
+      "ignored_repos": []
+    }
+  }
 }
 JSON
     echo "  registry written $registry  (base_dir: $base_dir)"

@@ -9,13 +9,20 @@ implementation.
 ### The tree
 
 **Base Dir**:
-The single root directory under which every Repository lives. Declared once in
-the Registry; all Repository identities are paths relative to it.
+A root directory under which Repositories live. Each is declared by one
+Collection, and the identities of the Repositories beneath it are paths
+relative to it. Two Base Dirs never overlap.
 _Avoid_: root, workspace, code dir
 
+**Collection**:
+A Base Dir together with the classification of the Repositories under it. A
+Registry holds one or more; a Repository belongs to exactly one.
+_Avoid_: tree, base dirs (each is more than a directory)
+
 **Repository**:
-A directory containing `.git`, found by walking Base Dir, identified by its
-path relative to Base Dir — one or more segments, e.g. `rtk` or `loop/ccloop`.
+A directory containing `.git`, found by walking a Base Dir, identified by its
+Base Dir and its path relative to it — one or more segments, e.g. `rtk` or
+`loop/ccloop`. Two Collections may each hold a Repository at the same path.
 _Avoid_: project, repo dir, checkout
 
 **Nested Repository**:
@@ -82,9 +89,9 @@ several questions, and one of them naming a Repository says nothing about
 whether another does.
 
 **Registry Order**:
-Alphabetical, ignoring case, in all three classes. A property of the tool
-rather than of whoever last edited the file: it is imposed both when the
-Registry is read and when it is written.
+Alphabetical, ignoring case, in all three classes and among Collections. A
+property of the tool rather than of whoever last edited the file: it is
+imposed both when the Registry is read and when it is written.
 
 **Drift**:
 Disagreement between the Registry and the disk. Always reported, never repaired
@@ -93,8 +100,8 @@ Lookup answered from one is a confident wrong answer.
 
 **Unclassified Repository**:
 Drift in the disk-has-it direction: a Repository on disk absent from all three
-classes. Every command that walks the tree reports these; only scan resolves
-them.
+classes of its Collection. Every command that walks the tree reports these;
+only scan resolves them.
 _Avoid_: new repo, untracked (that word is taken)
 
 **Stale Entry**:
@@ -106,6 +113,7 @@ or Ignored one.
 Drift in both directions at once: a Stale Entry and an Unclassified Repository
 shown to be the same Repository, which has simply been given a new address.
 The proof is the origin URL, never the directory name — so a Repository moved
-and renamed in one action is still one Relocation. Unproven is not reported:
+and renamed in one action is still one Relocation, and so is one moved into
+another Collection. Unproven is not reported:
 the two halves stay ordinary Drift.
 _Avoid_: rename (the name need not change), duplicate

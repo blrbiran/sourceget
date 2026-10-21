@@ -62,6 +62,11 @@ class Repo:
     index: int  # position in repos.json, used to sort the final report
     dir: str
     remote: str
+    base_dir: Path  # of the Collection it belongs to
+
+    @property
+    def path(self) -> Path:
+        return self.base_dir / self.dir
 
 
 @dataclass
@@ -69,6 +74,7 @@ class Result:
     index: int
     dir: str
     status: str
+    path: Path = Path()  # where it lives; the report prints it on failure
     detail: str = ""  # short note shown next to the status word
     step: str = ""  # which git step failed, e.g. "git pull"
     output: str = ""
@@ -83,8 +89,8 @@ class Result:
 
 
 @dataclass
-class Registry:
-    """The declared classification of every known Repository.
+class Collection:
+    """One Base Dir, and the classification of the Repositories under it.
 
     Three structures rather than one flat list with a flag, because the
     classes answer different questions: Tracked is synced and findable,
@@ -100,15 +106,32 @@ class Registry:
     untracked: dict[str, str]
     ignored: list[str]
 
+    def label(self, identity: str, several: bool) -> str:
+        """How scan names a Repository to its owner: bare when there is one
+        Collection, under its Base Dir as authored when two could share it."""
+        if not several:
+            return identity
+        return f"{self.base_dir_raw.rstrip('/')}/{identity}"
+
+
+@dataclass
+class Registry:
+    """Every Collection, in Registry Order of their Base Dirs (docs/adr/0005).
+
+    A Repository is identified by its Collection and its path relative to the
+    Base Dir, so two Collections may each hold one at the same path.
+    """
+
+    collections: list[Collection]
+
 
 @dataclass
 class Options:
-    base_dir: Path
     prefer: str | None
     timeout: int
     dry_run: bool
-    # Entries that look like they moved: old identity -> where it turned up.
-    moved: dict[str, str] = field(default_factory=dict)
+    # Entries that look like they moved: old path -> where it turned up.
+    moved: dict[Path, str] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------
@@ -204,10 +227,13 @@ create one, then run 'sourceget scan':
 
 mkdir -p ~/.sourceget && cat > ~/.sourceget/repos.json <<'JSON'
 {
-  "base_dir": "~/code",
-  "tracked_repos": {},
-  "untracked_repos": {},
-  "ignored_repos": []
+  "collections": {
+    "~/code": {
+      "tracked_repos": {},
+      "untracked_repos": {},
+      "ignored_repos": []
+    }
+  }
 }
 JSON"""
 
@@ -278,6 +304,48 @@ def repo_list(cfg: dict, class_key: str, path: Path) -> list[str]:
     return sorted(raw, key=sort_key)
 
 
+CLASS_KEYS = ("tracked_repos", "untracked_repos", "ignored_repos")
+
+
+def load_collection(base_raw: object, cfg: object, path: Path) -> Collection:
+    if not isinstance(base_raw, str) or not base_raw.strip():
+        die(f"{path}: a base dir must be a non-empty string")
+    if not isinstance(cfg, dict):
+        die(f"{path}: the collection at {base_raw!r} must be an object")
+    if "repos" in cfg:
+        # Reading an old-schema file under the new one would produce an empty
+        # registry that answers every Lookup "not found" — a confident wrong
+        # answer, which is the failure this tool exists to prevent.
+        die(f"{path}: 'repos' is the old single-list schema. The registry now "
+            f"splits into 'tracked_repos', 'untracked_repos' and "
+            f"'ignored_repos'; see repos.example.json.")
+
+    collection = Collection(
+        base_dir=Path(os.path.expanduser(base_raw)).resolve(),
+        base_dir_raw=base_raw,
+        tracked=repo_map(cfg, "tracked_repos", path),
+        untracked=repo_map(cfg, "untracked_repos", path),
+        ignored=repo_list(cfg, "ignored_repos", path),
+    )
+
+    # One directory in two classes gives contradictory answers to "sync it?"
+    # and "find it?". Refusing the file beats picking one silently.
+    seen: dict[str, str] = {}
+    for class_key, dirs in (
+        ("tracked_repos", collection.tracked),
+        ("untracked_repos", collection.untracked),
+        ("ignored_repos", collection.ignored),
+    ):
+        for key in dirs:
+            if key in seen:
+                if seen[key] == class_key:
+                    die(f"{path}: {key!r} appears twice in '{class_key}'")
+                die(f"{path}: {key!r} is in both '{seen[key]}' and "
+                    f"'{class_key}'")
+            seen[key] = class_key
+    return collection
+
+
 def load_registry(path: Path) -> Registry:
     try:
         raw = path.read_text(encoding="utf-8")
@@ -292,43 +360,39 @@ def load_registry(path: Path) -> Registry:
 
     if not isinstance(cfg, dict):
         die(f"{path}: top level must be an object")
-    if "repos" in cfg:
-        # Reading an old-schema file under the new one would produce an empty
-        # registry that answers every Lookup "not found" — a confident wrong
-        # answer, which is the failure this tool exists to prevent.
-        die(f"{path}: 'repos' is the old single-list schema. The registry now "
-            f"splits into 'tracked_repos', 'untracked_repos' and "
-            f"'ignored_repos'; see repos.example.json.")
 
-    base_raw = cfg.get("base_dir")
-    if not isinstance(base_raw, str) or not base_raw.strip():
-        die(f"{path}: 'base_dir' must be a non-empty string")
+    if "collections" in cfg:
+        stray = [key for key in ("base_dir", "repos", *CLASS_KEYS) if key in cfg]
+        if stray:
+            # Two places to put an entry means two answers to where it is.
+            die(f"{path}: {', '.join(repr(k) for k in stray)} belong inside a "
+                f"collection, not beside 'collections'")
+        raw_collections = cfg["collections"]
+        if not isinstance(raw_collections, dict) or not raw_collections:
+            die(f"{path}: 'collections' must be an object of base dir -> "
+                f"collection, naming at least one")
+        collections = [load_collection(base, body, path)
+                       for base, body in raw_collections.items()]
+    else:
+        # The single-base_dir form every Registry was written in before
+        # docs/adr/0005. Still read, as one Collection; the next write
+        # replaces it with the new form.
+        base_raw = cfg.get("base_dir")
+        if not isinstance(base_raw, str) or not base_raw.strip():
+            die(f"{path}: 'base_dir' must be a non-empty string, or "
+                f"'collections' an object of them")
+        collections = [load_collection(base_raw, cfg, path)]
 
-    registry = Registry(
-        base_dir=Path(os.path.expanduser(base_raw)).resolve(),
-        base_dir_raw=base_raw,
-        tracked=repo_map(cfg, "tracked_repos", path),
-        untracked=repo_map(cfg, "untracked_repos", path),
-        ignored=repo_list(cfg, "ignored_repos", path),
-    )
-
-    # One directory in two classes gives contradictory answers to "sync it?"
-    # and "find it?". Refusing the file beats picking one silently.
-    seen: dict[str, str] = {}
-    for class_key, dirs in (
-        ("tracked_repos", registry.tracked),
-        ("untracked_repos", registry.untracked),
-        ("ignored_repos", registry.ignored),
-    ):
-        for key in dirs:
-            if key in seen:
-                if seen[key] == class_key:
-                    die(f"{path}: {key!r} appears twice in '{class_key}'")
-                die(f"{path}: {key!r} is in both '{seen[key]}' and "
-                    f"'{class_key}'")
-            seen[key] = class_key
-
-    return registry
+    collections.sort(key=lambda c: sort_key(c.base_dir_raw))
+    # Overlapping Base Dirs would give one directory two identities and walk
+    # it twice. Refused like a directory in two classes, not resolved.
+    for i, outer in enumerate(collections):
+        for inner in collections[i + 1:]:
+            for a, b in ((outer, inner), (inner, outer)):
+                if b.base_dir.is_relative_to(a.base_dir):
+                    die(f"{path}: base dir {b.base_dir_raw!r} lies inside "
+                        f"{a.base_dir_raw!r}; collections must not overlap")
+    return Registry(collections=collections)
 
 
 # --------------------------------------------------------------------------
@@ -465,10 +529,10 @@ CHOICES = {
 }
 
 
-def registry_class(registry: Registry, identity: str) -> str:
-    if identity in registry.tracked:
+def registry_class(collection: Collection, identity: str) -> str:
+    if identity in collection.tracked:
         return TRACKED
-    if identity in registry.untracked:
+    if identity in collection.untracked:
         return UNTRACKED
     return IGNORED
 
@@ -489,11 +553,11 @@ def self_identity(base_dir: Path, script: Path | None = None) -> str | None:
     return None
 
 
-def ask(identity: str) -> str:
+def ask(label: str) -> str:
     while True:
         try:
             answer = input(
-                f"{identity}  [t]racked / [u]ntracked / [i]gnored / [s]kip? ")
+                f"{label}  [t]racked / [u]ntracked / [i]gnored / [s]kip? ")
         except EOFError:
             # No stdin. Same outcome as Ctrl-C: nothing is written.
             raise KeyboardInterrupt
@@ -509,10 +573,12 @@ def ask(identity: str) -> str:
 MOVED_CHOICES = {"y": True, "yes": True, "n": False, "no": False}
 
 
-def ask_moved(move: Relocation) -> bool:
+def ask_moved(move: Relocation, several: bool) -> bool:
     while True:
         try:
-            answer = input(f"{move.old} -> {move.new}   moved? [y]es / [n]o ")
+            answer = input(f"{move.source.label(move.old, several)} -> "
+                           f"{move.target.label(move.new, several)}   "
+                           f"moved? [y]es / [n]o ")
         except EOFError:
             # No stdin. Same outcome as Ctrl-C: nothing is written.
             raise KeyboardInterrupt
@@ -522,29 +588,37 @@ def ask_moved(move: Relocation) -> bool:
         print("  answer y or n")
 
 
-def report_drift(drift: Drift) -> None:
-    """One line, never a prompt.
+def report_drift(drifts: list[tuple[Collection, Drift]]) -> None:
+    """One line, never a prompt, summed over every Collection.
 
     sync runs unattended, so it says what it saw and moves on; only scan
     resolves drift, and nothing is ever repaired implicitly.
     """
+    unclassified = sum(len(d.unclassified) for _, d in drifts)
+    stale = sum(len(d.stale) for _, d in drifts)
     parts = []
-    if drift.unclassified:
-        parts.append(f"{len(drift.unclassified)} unclassified")
-    if drift.stale:
-        parts.append(f"{len(drift.stale)} stale")
+    if unclassified:
+        parts.append(f"{unclassified} unclassified")
+    if stale:
+        parts.append(f"{stale} stale")
     if parts:
         print(f"drift: {', '.join(parts)} - run 'sourceget scan' to review")
 
 
-def find_drift(registry: Registry, on_disk: list[str]) -> Drift:
-    classified = set(registry.tracked) | set(registry.untracked) | set(registry.ignored)
+def find_drift(collection: Collection, on_disk: list[str]) -> Drift:
+    classified = (set(collection.tracked) | set(collection.untracked)
+                  | set(collection.ignored))
     present = set(on_disk)
     return Drift(
         unclassified=[d for d in on_disk if d not in classified],
-        stale=[d for d in list(registry.tracked) + list(registry.untracked)
-               + list(registry.ignored) if d not in present],
+        stale=[d for d in list(collection.tracked) + list(collection.untracked)
+               + list(collection.ignored) if d not in present],
     )
+
+
+def registry_drift(registry: Registry) -> list[tuple[Collection, Drift]]:
+    return [(c, find_drift(c, walk_repositories(c.base_dir)))
+            for c in registry.collections]
 
 
 @dataclass
@@ -563,9 +637,11 @@ class Relocation:
     new: str  # the Unclassified Repository
     cls: str  # tracked or untracked; it travels with the repository
     remote: str
+    source: Collection  # holding the Stale Entry
+    target: Collection  # where the repository turned up; may be another one
 
 
-def find_relocations(registry: Registry, drift: Drift,
+def find_relocations(drifts: list[tuple[Collection, Drift]],
                      timeout: int = DEFAULT_TIMEOUT) -> list[Relocation]:
     """Pair up the two halves of the drift, on the evidence of the origin.
 
@@ -584,36 +660,46 @@ def find_relocations(registry: Registry, drift: Drift,
     is nothing to match on. That costs little - an Ignored repository is
     neither synced nor findable, so a stale entry for one cannot produce the
     duplicate checkout this exists to prevent.
+
+    Pairs are looked for across Collections too (docs/adr/0005): the origin
+    does not care which Base Dir a checkout sits under, and a move between two
+    left unpaired would be cloned back like any other.
     """
-    stale_by_url: dict[str, list[str]] = {}
-    for name in drift.stale:
-        cls = registry_class(registry, name)
-        if cls == IGNORED:
-            continue
-        url = (registry.tracked if cls == TRACKED else registry.untracked)[name]
-        if url:
-            stale_by_url.setdefault(normalize_remote(url), []).append(name)
+    stale_by_url: dict[str, list[tuple[Collection, str]]] = {}
+    for collection, drift in drifts:
+        for name in drift.stale:
+            cls = registry_class(collection, name)
+            if cls == IGNORED:
+                continue
+            entries = collection.tracked if cls == TRACKED else collection.untracked
+            if entries[name]:
+                stale_by_url.setdefault(normalize_remote(entries[name]),
+                                        []).append((collection, name))
     if not stale_by_url:
         # No entry to move anything to. Worth checking first: what follows
         # runs a git command per unclassified repository.
         return []
 
-    disk_by_url: dict[str, list[str]] = {}
-    for name in drift.unclassified:
-        url = read_origin(registry.base_dir / name, timeout)
-        if url:
-            disk_by_url.setdefault(normalize_remote(url), []).append(name)
+    disk_by_url: dict[str, list[tuple[Collection, str]]] = {}
+    for collection, drift in drifts:
+        for name in drift.unclassified:
+            url = read_origin(collection.base_dir / name, timeout)
+            if url:
+                disk_by_url.setdefault(normalize_remote(url),
+                                       []).append((collection, name))
 
     moves = []
     for url, olds in stale_by_url.items():
         news = disk_by_url.get(url, [])
         if len(olds) != 1 or len(news) != 1:
             continue
-        cls = registry_class(registry, olds[0])
-        entries = registry.tracked if cls == TRACKED else registry.untracked
-        moves.append(Relocation(old=olds[0], new=news[0], cls=cls,
-                                remote=entries[olds[0]]))
-    moves.sort(key=lambda move: sort_key(move.old))
+        (source, old), (target, new) = olds[0], news[0]
+        cls = registry_class(source, old)
+        entries = source.tracked if cls == TRACKED else source.untracked
+        moves.append(Relocation(old=old, new=new, cls=cls, remote=entries[old],
+                                source=source, target=target))
+    moves.sort(key=lambda move: (sort_key(move.source.base_dir_raw),
+                                 sort_key(move.old)))
     return moves
 
 
@@ -621,6 +707,7 @@ def find_relocations(registry: Registry, drift: Drift,
 class Match:
     name: str  # the Repository identity, relative to base_dir
     path: Path  # absolute, and verified to exist
+    base_dir: Path
     synced: bool
     remote: str
     key: tuple[int, str]  # from rank(), used to order the hits
@@ -641,19 +728,26 @@ def collect(registry: Registry, query: str, *, fuzzy: bool,
     Repository is a directory, so a leftover file of the same name does not
     count. The Registry can then only ever cost an answer, never produce a
     path to something that is not there.
+
+    Every Collection is asked (docs/adr/0005), so the same identity in two of
+    them is two answers.
     """
     found: list[Match] = []
-    for entries, synced in ((registry.tracked, True), (registry.untracked, False)):
-        for identity, remote in entries.items():
-            key = rank(query, identity, fuzzy=fuzzy, case_sensitive=case_sensitive)
-            if key is None:
-                continue
-            path = registry.base_dir / identity
-            if not path.is_dir():
-                continue
-            found.append(Match(name=identity, path=path, synced=synced,
-                               remote=remote, key=key))
-    found.sort(key=lambda m: m.key)
+    for collection in registry.collections:
+        for entries, synced in ((collection.tracked, True),
+                                (collection.untracked, False)):
+            for identity, remote in entries.items():
+                key = rank(query, identity, fuzzy=fuzzy,
+                           case_sensitive=case_sensitive)
+                if key is None:
+                    continue
+                path = collection.base_dir / identity
+                if not path.is_dir():
+                    continue
+                found.append(Match(name=identity, path=path,
+                                   base_dir=collection.base_dir, synced=synced,
+                                   remote=remote, key=key))
+    found.sort(key=lambda m: (m.key, str(m.path)))
     return found
 
 
@@ -694,7 +788,7 @@ def find_all(registry: Registry, queries: list[str], *, fuzzy: bool = False,
     first because rank levels are numbered per stage and mean nothing across
     the two.
     """
-    owner: dict[str, tuple[tuple, Match]] = {}
+    owner: dict[Path, tuple[tuple, Match]] = {}
     unmatched: list[str] = []
     fell_back: list[str] = []
     for order, query in enumerate(queries):
@@ -708,8 +802,8 @@ def find_all(registry: Registry, queries: list[str], *, fuzzy: bool = False,
         for hit in matches:
             hit.query, hit.exact = query, exact
             claim = (0 if exact else 1, hit.key, order)
-            if hit.name not in owner or claim < owner[hit.name][0]:
-                owner[hit.name] = (claim, hit)
+            if hit.path not in owner or claim < owner[hit.path][0]:
+                owner[hit.path] = (claim, hit)
     # Grouped by the order the queries were written, best first within a
     # group: the caller asked in an order, and reading the answer back
     # against the question is easier than reading it against a global rank.
@@ -798,13 +892,40 @@ def dump_registry(registry: Registry) -> str:
     alignment this replaces had already drifted in several entries, and a
     writer that has to protect it cannot express "insert a key" or "create a
     missing list" — which is exactly what scan needs.
+
+    Always the Collections form, even for one, and whatever form was read
+    (docs/adr/0005): the single-base_dir form is replaced by the first write
+    that has a reason to happen.
     """
-    lines = ["{", f"  {jstr('base_dir')}: {jstr(registry.base_dir_raw)},", ""]
-    lines += dump_map("tracked_repos", registry.tracked, comma=True) + [""]
-    lines += dump_map("untracked_repos", registry.untracked, comma=True) + [""]
-    lines += dump_list("ignored_repos", registry.ignored, comma=False)
-    lines.append("}")
+    lines = ["{", f"  {jstr('collections')}: {{"]
+    last = len(registry.collections) - 1
+    for i, collection in enumerate(registry.collections):
+        body = (dump_map("tracked_repos", collection.tracked, comma=True) + [""]
+                + dump_map("untracked_repos", collection.untracked, comma=True)
+                + [""]
+                + dump_list("ignored_repos", collection.ignored, comma=False))
+        lines.append(f"    {jstr(collection.base_dir_raw)}: {{")
+        lines += [f"    {line}" if line else "" for line in body]
+        lines.append(f"    }}{',' if i < last else ''}")
+        if i < last:
+            lines.append("")
+    lines += ["  }", "}"]
     return "\n".join(lines) + "\n"
+
+
+def expected_json(registry: Registry) -> dict:
+    """What dump_registry's text has to parse back to."""
+    return {"collections": {
+        c.base_dir_raw: {
+            "tracked_repos": c.tracked,
+            "untracked_repos": c.untracked,
+            # scan appends its answers, so the in-memory list is the one thing
+            # here that is not sorted yet. Comparing against the sorted form
+            # is what keeps this a round-trip check rather than an order check.
+            "ignored_repos": sorted(c.ignored, key=sort_key),
+        }
+        for c in registry.collections
+    }}
 
 
 def write_registry(path: Path, registry: Registry) -> None:
@@ -821,23 +942,18 @@ def write_registry(path: Path, registry: Registry) -> None:
     # text has to prove itself before it is allowed to replace the old one.
     # This guard already caught a real formatter bug during the migration.
     parsed = json.loads(text, object_pairs_hook=no_dup_keys)
-    expected = {
-        "base_dir": registry.base_dir_raw,
-        "tracked_repos": registry.tracked,
-        "untracked_repos": registry.untracked,
-        # scan appends its answers, so the in-memory list is the one thing here
-        # that is not sorted yet. Comparing against the sorted form is what
-        # keeps this a round-trip check rather than an order check.
-        "ignored_repos": sorted(registry.ignored, key=sort_key),
-    }
-    if parsed != expected:
+    if parsed != expected_json(registry):
         raise ValueError(f"generated registry does not round-trip: {path}")
     # Alphabetical order is a promise the Registry makes, so the writer has to
     # prove its own output keeps it, to the same standard as the JSON itself.
-    for class_key in ("tracked_repos", "untracked_repos", "ignored_repos"):
-        keys = list(parsed[class_key])
-        if keys != sorted(keys, key=sort_key):
-            raise ValueError(f"generated registry did not sort '{class_key}'")
+    bases = list(parsed["collections"])
+    if bases != sorted(bases, key=sort_key):
+        raise ValueError("generated registry did not sort 'collections'")
+    for body in parsed["collections"].values():
+        for class_key in CLASS_KEYS:
+            keys = list(body[class_key])
+            if keys != sorted(keys, key=sort_key):
+                raise ValueError(f"generated registry did not sort '{class_key}'")
 
     if path.exists():
         shutil.copy2(path, path.with_name(path.name + ".bak"))
@@ -943,13 +1059,14 @@ def fill_blank_remotes(
     blanks = [r for r in repos if not r.remote]
     if not blanks:
         return
-    discovered: dict[str, str] = {}
+    by_base = {c.base_dir: c for c in registry.collections}
+    discovered = 0
     for repo in blanks:
-        url = read_origin(opts.base_dir / repo.dir, opts.timeout)
+        url = read_origin(repo.path, opts.timeout)
         if url:
             repo.remote = url
-            registry.tracked[repo.dir] = url
-            discovered[repo.dir] = url
+            by_base[repo.base_dir].tracked[repo.dir] = url
+            discovered += 1
             print(f"  discovered  {repo.dir}  ->  {url}")
     if discovered and write_back and not opts.dry_run:
         try:
@@ -957,7 +1074,7 @@ def fill_blank_remotes(
         except (OSError, ValueError) as exc:
             print(f"warning: {config_path} left untouched: {exc}", file=sys.stderr)
         else:
-            print(f"  wrote {len(discovered)} remote URL(s) to {config_path.name}")
+            print(f"  wrote {discovered} remote URL(s) to {config_path.name}")
 
 
 # --------------------------------------------------------------------------
@@ -966,10 +1083,10 @@ def fill_blank_remotes(
 
 
 def sync_repo(repo: Repo, opts: Options) -> Result:
-    path = opts.base_dir / repo.dir
-    res = Result(index=repo.index, dir=repo.dir, status=UP_TO_DATE)
+    path = repo.path
+    res = Result(index=repo.index, dir=repo.dir, status=UP_TO_DATE, path=path)
 
-    moved_to = opts.moved.get(repo.dir)
+    moved_to = opts.moved.get(path)
     if moved_to:
         # Cloning the old path back would recreate it, the entry would stop
         # being stale, and the evidence of the move would be gone for good -
@@ -1089,7 +1206,8 @@ def timed_sync(repo: Repo, opts: Options, live: "Live | None" = None) -> Result:
     try:
         res = sync_repo(repo, opts)
     except Exception as exc:  # never let one repo take the pool down
-        res = Result(index=repo.index, dir=repo.dir, status=FAILED, detail=str(exc))
+        res = Result(index=repo.index, dir=repo.dir, status=FAILED,
+                     path=repo.path, detail=str(exc))
     finally:
         if live:
             live.finish(repo.dir)
@@ -1262,7 +1380,7 @@ def progress_line(n: int, total: int, res: Result, width: int) -> str:
     return "  ".join(cells)
 
 
-def report(results: list[Result], base_dir: Path, elapsed: float) -> int:
+def report(results: list[Result], elapsed: float) -> int:
     # Real-time output was by completion order; the summary sorts back to
     # config order so it stays easy to look things up.
     results = sorted(results, key=lambda r: r.index)
@@ -1322,12 +1440,12 @@ def report(results: list[Result], base_dir: Path, elapsed: float) -> int:
         print("Failure details:")
         for res in buckets[FAILED]:
             print()
-            print(f"  {res.dir}  ({base_dir / res.dir})")
+            print(f"  {res.dir}  ({res.path})")
             if res.step:
                 print(f"    step: {res.step}")
             for line in excerpt(res.output):
                 print(f"    | {line}")
-            for hint in explain(res.output, base_dir / res.dir):
+            for hint in explain(res.output, res.path):
                 print(f"    -> {hint}")
 
     return 1 if buckets[FAILED] else 0
@@ -1437,7 +1555,8 @@ repository it never asked about while the one it needed is missing.
 stdout  absolute paths, one per line, and nothing else
         with --json, one object:
         {query: [...], exact, count, unmatched: [...],
-         matches: [{name, path, synced, remote, query, exact}]}
+         matches: [{name, path, base_dir, synced, remote, query, exact}]}
+        name is relative to base_dir; two Collections may each hold one
 stderr  one line per query that fell back, one per query that matched nothing
         when more than one was asked, one when more than one repository
         matched; all silent under --json
@@ -1456,9 +1575,9 @@ is the part that matters at the point of use.
 """
 
 SCAN_DESCRIPTION = """\
-Classify every repository under base_dir that the Registry does not know.
+Classify every repository under a base dir that the Registry does not know.
 
-Walks base_dir and stops descending at each repository, so submodules, git
+Walks every Collection's base dir and stops descending at each repository, so submodules, git
 worktrees and vendored clones inside one are never offered. Each unknown
 repository is then asked about, one at a time:
 
@@ -1493,13 +1612,19 @@ way to tell which answers had been recorded.
 Entries with nothing on disk are reported and never removed: a Tracked one is
 simply a repository not cloned yet.
 
+With several Collections, each repository is named under its base dir as
+authored, `~/work/stranger`, so it is clear which one an answer lands in. A
+move may cross Collections: the origin is the proof, wherever it turned up.
+
 --json is the non-interactive mode. It asks nothing - a prompt would hang an
 agent on stdin - and only reports.
 
 stdout  the prompts and a summary
         with --json, one object:
-        {base_dir, unclassified, stale:[{name, class}],
-         moved:[{from, to, class}]}
+        {collections: [{base_dir, unclassified, stale:[{name, class}],
+                        moved:[{from, to, class, to_base_dir}]}]}
+        a move is listed under the Collection holding the stale entry, and
+        to_base_dir says where the repository turned up
         an unconfirmed move stays listed as unclassified and stale as well:
         it really is both until someone says otherwise
 stderr  directories that could not be read, and any fatal error
@@ -1639,55 +1764,71 @@ def main(argv: list[str]) -> int:
 def cmd_scan(args: argparse.Namespace) -> int:
     config_path = resolve_config_path(args.config)
     registry = load_registry(config_path)
-    drift = find_drift(registry, walk_repositories(registry.base_dir))
-    moves = find_relocations(registry, drift)
+    drifts = registry_drift(registry)
+    moves = find_relocations(drifts)
+    several = len(registry.collections) > 1
 
     if args.json:
         print(json.dumps({
-            "base_dir": str(registry.base_dir),
-            # A candidate stays in both lists until it is confirmed. It really
-            # is unclassified - the repository on disk is one the Registry
-            # does not know, and sync would still clone the old path back - so
-            # dropping it here would exit 0 and report drift that is not gone.
-            "unclassified": drift.unclassified,
-            "stale": [{"name": name, "class": registry_class(registry, name)}
-                      for name in drift.stale],
-            "moved": [{"from": m.old, "to": m.new, "class": m.cls}
-                      for m in moves],
+            # One shape whatever the number of Collections (docs/adr/0005):
+            # an agent should not have to tell two layouts apart.
+            "collections": [
+                {
+                    "base_dir": str(collection.base_dir),
+                    # A candidate stays in both lists until it is confirmed.
+                    # It really is unclassified - the repository on disk is
+                    # one the Registry does not know, and sync would still
+                    # clone the old path back - so dropping it here would exit
+                    # 0 and report drift that is not gone.
+                    "unclassified": drift.unclassified,
+                    "stale": [{"name": name,
+                               "class": registry_class(collection, name)}
+                              for name in drift.stale],
+                    # Listed under the Collection holding the stale entry; the
+                    # repository may have turned up under another one.
+                    "moved": [{"from": m.old, "to": m.new, "class": m.cls,
+                               "to_base_dir": str(m.target.base_dir)}
+                              for m in moves if m.source is collection],
+                }
+                for collection, drift in drifts
+            ],
         }, ensure_ascii=False, indent=2))
-        return 1 if drift.unclassified else 0
+        return 1 if any(d.unclassified for _, d in drifts) else 0
 
     confirmed = []
     for move in moves:
         # Before the classification round: being asked to classify a
         # repository that already has a class, under its old address, is a
         # question with no right answer.
-        if ask_moved(move):
+        if ask_moved(move, several):
             confirmed.append(move)
-    arrived = {move.new for move in confirmed}
+    arrived = {(id(m.target), m.new) for m in confirmed}
+    departed = {(id(m.source), m.old) for m in confirmed}
 
-    left_stale = [name for name in drift.stale
-                  if name not in {move.old for move in confirmed}]
+    left_stale = [(c, name) for c, drift in drifts for name in drift.stale
+                  if (id(c), name) not in departed]
     if left_stale:
         print(f"stale: {len(left_stale)} classified repositories are not on "
               f"disk, left alone (normal for a Tracked entry not cloned yet)")
-        for name in left_stale:
-            print(f"  {name} ({registry_class(registry, name)})")
-    to_classify = [name for name in drift.unclassified if name not in arrived]
+        for c, name in left_stale:
+            print(f"  {c.label(name, several)} ({registry_class(c, name)})")
+    to_classify = [(c, name) for c, drift in drifts for name in drift.unclassified
+                   if (id(c), name) not in arrived]
     if not to_classify and not confirmed:
         print("nothing to classify")
         return 0
 
-    me = self_identity(registry.base_dir)
-    answers: dict[str, str] = {}
-    for identity in to_classify:
-        if identity == me:
+    answers: list[tuple[Collection, str, str]] = []
+    for collection, identity in to_classify:
+        if identity == self_identity(collection.base_dir):
             # The answer is always the same, and asking again on every machine
             # is noise. A notice, not a silent decision.
-            answers[identity] = UNTRACKED
-            print(f"{identity}: untracked, without asking - this is sourceget itself")
+            answers.append((collection, identity, UNTRACKED))
+            print(f"{collection.label(identity, several)}: untracked, without "
+                  f"asking - this is sourceget itself")
             continue
-        answers[identity] = ask(identity)
+        answers.append((collection, identity,
+                        ask(collection.label(identity, several))))
 
     # Only now, with every question answered - the move round included. An
     # interrupted scan leaves the registry exactly as it found it, because a
@@ -1695,21 +1836,26 @@ def cmd_scan(args: argparse.Namespace) -> int:
     # recorded.
     for move in confirmed:
         # The class and the URL travel with the repository: it is the same
-        # project at a new address, not a new one to classify from scratch.
-        entries = registry.tracked if move.cls == TRACKED else registry.untracked
-        entries.pop(move.old, None)
-        entries[move.new] = move.remote
+        # project at a new address, not a new one to classify from scratch -
+        # even when that address is in another Collection.
+        if move.cls == TRACKED:
+            move.source.tracked.pop(move.old, None)
+            move.target.tracked[move.new] = move.remote
+        else:
+            move.source.untracked.pop(move.old, None)
+            move.target.untracked[move.new] = move.remote
     recorded = 0
-    for identity, choice in answers.items():
+    for collection, identity, choice in answers:
         if choice == SKIP:
             continue
         if choice == IGNORED:
-            registry.ignored.append(identity)
+            collection.ignored.append(identity)
         else:
             # Untracked keeps a URL too, so find --json can report a remote
             # without shelling out to git for every hit.
-            url = read_origin(registry.base_dir / identity, DEFAULT_TIMEOUT)
-            target = registry.tracked if choice == TRACKED else registry.untracked
+            url = read_origin(collection.base_dir / identity, DEFAULT_TIMEOUT)
+            target = (collection.tracked if choice == TRACKED
+                      else collection.untracked)
             target[identity] = url
         recorded += 1
 
@@ -1722,7 +1868,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         if confirmed:
             noted.append(f"{len(confirmed)} move(s)")
         print(f"recorded {' and '.join(noted)} in {config_path}")
-    skipped = sum(1 for choice in answers.values() if choice == SKIP)
+    skipped = sum(1 for _, _, choice in answers if choice == SKIP)
     if skipped:
         print(f"{skipped} left unclassified; scan will ask again")
     return 1 if skipped else 0
@@ -1752,6 +1898,8 @@ def cmd_find(args: argparse.Namespace) -> int:
                 {
                     "name": m.name,
                     "path": str(m.path),
+                    # name is relative to this; two Collections may share it.
+                    "base_dir": str(m.base_dir),
                     "synced": m.synced,
                     "remote": m.remote,
                     # Per hit as well as overall: with several queries the one
@@ -1798,13 +1946,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     config_path = resolve_config_path(args.config)
     registry = load_registry(config_path)
-    base_dir = registry.base_dir
-    if not registry.tracked:
-        die(f"{config_path}: 'tracked_repos' is empty, nothing to sync")
+    # Registry order, Collection by Collection: the summary sorts by index,
+    # so it reads grouped by Base Dir.
     repos = [
-        Repo(index=i, dir=key, remote=url)
-        for i, (key, url) in enumerate(registry.tracked.items())
+        Repo(index=i, dir=key, remote=url, base_dir=base)
+        for i, (base, key, url) in enumerate(
+            (c.base_dir, key, url)
+            for c in registry.collections for key, url in c.tracked.items())
     ]
+    if not repos:
+        die(f"{config_path}: 'tracked_repos' is empty, nothing to sync")
     repos, unmatched, fell_back = select(repos, args.patterns,
                                          fuzzy=args.fuzzy,
                                          case_sensitive=args.case_sensitive)
@@ -1815,25 +1966,25 @@ def cmd_sync(args: argparse.Namespace) -> int:
         asked = ", ".join(repr(p) for p in unmatched)
         die(f"no repository matched {asked}")
 
-    drift = find_drift(registry, walk_repositories(base_dir))
+    drifts = registry_drift(registry)
     opts = Options(
-        base_dir=base_dir,
         prefer=args.prefer,
         timeout=args.timeout,
         dry_run=args.dry_run,
-        moved={m.old: m.new for m in find_relocations(registry, drift,
-                                                      args.timeout)},
+        moved={m.source.base_dir / m.old: m.new
+               for m in find_relocations(drifts, args.timeout)},
     )
 
     mode = ", dry-run" if args.dry_run else ""
-    print(f"=== Syncing {len(repos)} repos into {base_dir} "
+    into = ", ".join(str(c.base_dir) for c in registry.collections)
+    print(f"=== Syncing {len(repos)} repos into {into} "
           f"(jobs={args.jobs}{mode}) ===")
     for pattern in fell_back:
         # Same reason as find's: a fallback that says nothing is a fuzzy
         # default wearing an exact one's name. Here it goes to stdout, with
         # the rest of the progress report.
         print(f"no repository matched {pattern!r} exactly, fell back to fuzzy")
-    report_drift(drift)
+    report_drift(drifts)
 
     fill_blank_remotes(repos, registry, config_path, opts,
                        write_back=not args.no_write_back)
@@ -1868,7 +2019,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             live.draw()
     live.clear()
 
-    return report(results, base_dir, time.monotonic() - started)
+    return report(results, time.monotonic() - started)
 
 
 if __name__ == "__main__":

@@ -98,8 +98,10 @@ Three more terms you will meet in the output:
   clone the old path back. See
   [ADR-0004](docs/adr/0004-a-moved-repository-is-offered-as-a-move.md).
 
-A repository is identified by its path **relative to `base_dir`** — `ripgrep`,
-or `tools/ripgrep`. Walking stops at each repository, so submodules, git
+A repository is identified by its path **relative to the base dir it lives
+under** — `ripgrep`, or `tools/ripgrep`. A Registry may hold several base dirs,
+each with its own classes (a **Collection**); the same path under two of them
+is two repositories. Walking stops at each repository, so submodules, git
 worktrees and vendored clones inside one are never listed separately.
 
 The full glossary is [`CONTEXT.md`](CONTEXT.md).
@@ -117,9 +119,9 @@ Clones or updates every **Tracked** repository, in parallel. For each: `git
 pull`, then `git fetch --prune`, then `git submodule update` when there are
 submodules. Missing ones are cloned.
 
-Patterns name directories relative to `base_dir` and match the way `find`
-matches — exactly first, case-insensitively, falling back to substring and
-glob, **each pattern on its own**. `sync ccloop` syncs `ccloop` and not
+Patterns name directories relative to their base dir, in every Collection,
+and match the way `find` matches — exactly first, case-insensitively, falling
+back to substring and glob, **each pattern on its own**. `sync ccloop` syncs `ccloop` and not
 `ccloop-extra`; `sync loop` still pulls everything under `loop/`; `sync ecc`
 still selects a directory named `ECC`; `sync ccloop loop` does both. A pattern
 matching nothing stops the run with exit `2` before anything is touched,
@@ -214,8 +216,8 @@ that is not there.
 
 ### `sourceget scan`
 
-Asks about every repository under `base_dir` that the Registry does not know,
-one at a time:
+Asks about every repository under any base dir that the Registry does not
+know, one at a time:
 
 ```
 tools/ripgrep  [t]racked / [u]ntracked / [i]gnored / [s]kip?
@@ -285,34 +287,53 @@ two Registries silently coexisting would mean answering from the wrong one.
 
 ```json
 {
-  "base_dir": "~/code",
+  "collections": {
+    "~/code": {
+      "tracked_repos": {
+        "ast-grep":                "git@github.com:ast-grep/ast-grep.git",
+        "loop/ralph-orchestrator": "git@github.com:mikeyobrien/ralph-orchestrator.git"
+      },
 
-  "tracked_repos": {
-    "ast-grep":              "git@github.com:ast-grep/ast-grep.git",
-    "loop/ralph-orchestrator": "git@github.com:mikeyobrien/ralph-orchestrator.git",
-    "superpowers":           "https://github.com/obra/superpowers.git"
-  },
+      "untracked_repos": {
+        "my-side-project":         "git@github.com:me/my-side-project.git"
+      },
 
-  "untracked_repos": {
-    "my-side-project":       "git@github.com:me/my-side-project.git"
-  },
+      "ignored_repos": [
+        "temp"
+      ]
+    },
 
-  "ignored_repos": [
-    "temp",
-    "scratch/spike-2026-07"
-  ]
+    "~/work": {
+      "tracked_repos": {},
+
+      "untracked_repos": {
+        "team-service":            "git@github.com:example/team-service.git"
+      },
+
+      "ignored_repos": []
+    }
+  }
 }
 ```
 
-- Keys are paths relative to `base_dir`. Absolute paths and `..` are refused.
+- `collections` maps each base dir, `~` kept as written, to the classes of
+  the repositories under it. Two base dirs that overlap — one inside the
+  other — are refused. See
+  [ADR-0005](docs/adr/0005-a-registry-holds-several-collections.md).
+- The older form, a single `"base_dir": "~/code"` beside the three classes, is
+  still read, as one Collection. Whatever next writes the file writes the new
+  form; nothing rewrites it just to migrate.
+- Keys are paths relative to their base dir. Absolute paths and `..` are
+  refused.
 - Untracked entries keep a URL too, so `find --json` can report a remote
   without running git for every hit. It is `""` when the checkout has no
   `origin`.
 - Ignored is a bare list: a URL for something never synced and never findable
   is noise.
-- A directory appearing in two classes, or twice in one, is refused outright
-  rather than resolved silently.
-- All three classes are kept in alphabetical order, ignoring case. The order
+- A directory appearing in two classes of one Collection, or twice in one
+  class, is refused outright rather than resolved silently.
+- All three classes, and the Collections themselves, are kept in alphabetical
+  order, ignoring case. The order
   is imposed both when the Registry is read and when it is written, so a
   hand-edit that lands an entry in the wrong place fixes itself and `sync`'s
   report order never depends on who typed last.
@@ -346,6 +367,7 @@ answered, `1` when any matched nothing:
     {
       "name": "tools/ripgrep",
       "path": "/Users/you/code/tools/ripgrep",
+      "base_dir": "/Users/you/code",
       "synced": true,
       "remote": "git@github.com:BurntSushi/ripgrep.git",
       "query": "ripgrep",
@@ -355,7 +377,9 @@ answered, `1` when any matched nothing:
 }
 ```
 
-`query` is always a list, and every hit says which query found it. Top-level
+`query` is always a list, and every hit says which query found it. `name` is
+relative to the hit's `base_dir`: with several Collections the same name can
+come back twice, and `base_dir` (or `path`) is what tells them apart. Top-level
 `exact` means *every* query was answered exactly; the per-hit `exact` is the
 one to read when several were asked, since one flag cannot describe several
 answers. `unmatched` lists the queries that found nothing — the same thing the
@@ -376,20 +400,29 @@ when clean:
 
 ```json
 {
-  "base_dir": "/Users/you/code",
-  "unclassified": ["tools/new-thing", "tools/ccloop"],
-  "stale": [{"name": "old-thing", "class": "untracked"},
-            {"name": "loop/ccloop", "class": "tracked"}],
-  "moved": [{"from": "loop/ccloop", "to": "tools/ccloop",
-             "class": "tracked"}]
+  "collections": [
+    {
+      "base_dir": "/Users/you/code",
+      "unclassified": ["tools/new-thing", "tools/ccloop"],
+      "stale": [{"name": "old-thing", "class": "untracked"},
+                {"name": "loop/ccloop", "class": "tracked"}],
+      "moved": [{"from": "loop/ccloop", "to": "tools/ccloop",
+                 "class": "tracked", "to_base_dir": "/Users/you/code"}]
+    }
+  ]
 }
 ```
+
+One object per Collection, in the same shape however many there are. A move is
+listed under the Collection holding the stale entry; `to_base_dir` says where
+the repository turned up, which can be another Collection.
 
 A `stale` entry in class `tracked` is just one not cloned yet; in `untracked`
 or `ignored` it is a dead entry.
 
 `moved` pairs up the two halves of the drift when one entry and one repository
-on disk share an origin — the repository was given a new address. It is
+on disk share an origin — the repository was given a new address, possibly
+under another base dir. It is
 advisory: a candidate stays listed as `unclassified` and `stale` as well,
 because until someone confirms it, it is both. That also keeps the exit code
 honest — a tree whose only drift is an unconfirmed move still exits `1`, and
@@ -408,11 +441,11 @@ Rules of thumb:
 
 ## Why lookup answers from the Registry
 
-A live walk of `base_dir` would be fast and could never go stale, so answering
-from a stored list looks like the worse trade. It is about which way the
-default points.
+A live walk of the base dirs would be fast and could never go stale, so
+answering from a stored list looks like the worse trade. It is about which way
+the default points.
 
-A live walk makes lookup a **denylist**: whatever appears under `base_dir` is
+A live walk makes lookup a **denylist**: whatever appears under a base dir is
 exposed to whoever asks, and your only recourse is to name it Ignored after
 the fact. The Registry makes it an **allowlist**: an agent is shown the set of
 projects you have vetted, and a checkout nobody has classified yet is not in
