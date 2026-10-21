@@ -1923,13 +1923,13 @@ def history(monkeypatch, by_name, now=None):
     return calls
 
 
-def test_heat_counts_rolling_windows_and_weights_recent_work(monkeypatch):
+def test_heat_counts_rolling_windows_and_weights_recent_work(tmp_path, monkeypatch):
     """Rolling 7 and 30 days, not calendar ones that reset every Monday. The
     index halves a commit's weight every 14 days, so a commit today counts
     twice what one a fortnight old does."""
     history(monkeypatch, {"r": [0.5, 3, 15, 40, 100]})
     now = __import__("time").time()
-    heat, why = sourceget.heat_of(Path("/x/r"), now, 5)
+    heat, why = sourceget.heat_of(make_repo(tmp_path, "r"), now, 5)
     assert why == ""
     assert (heat.commits_7d, heat.commits_30d) == (2, 3)
     expected = sum(0.5 ** (age / 14) for age in [0.5, 3, 15, 40])
@@ -1938,11 +1938,41 @@ def test_heat_counts_rolling_windows_and_weights_recent_work(monkeypatch):
     assert heat.weekly == [0] * 6 + [1] + [0] * 2 + [1] + [0] + [2]
 
 
-def test_heat_reads_the_current_branch_only(monkeypatch):
+def test_a_git_warning_beside_the_timestamps_is_not_a_crash(tmp_path, monkeypatch):
+    """run_git folds stderr into the output, so a warning can arrive with exit
+    0. Parsing it as a timestamp used to take the whole list down."""
+    now = __import__("time").time()
+    monkeypatch.setattr(sourceget, "run_git", lambda args, cwd, timeout: (
+        0, f"warning: refname 'HEAD' is ambiguous.\n{int(now - 86400)}\n"))
+    heat, _ = sourceget.heat_of(make_repo(tmp_path, "r"), now, 5)
+    assert heat.commits_7d == 1
+
+
+def test_a_directory_without_git_has_no_heat_of_its_own(tmp_path, monkeypatch):
+    """git would walk up to an enclosing repository and report its history as
+    this directory's - a confident wrong answer. It is unreadable instead."""
+    monkeypatch.setattr(sourceget, "run_git",
+                        lambda *a, **k: pytest.fail("ran git"))
+    (tmp_path / "plain").mkdir()
+    heat, why = sourceget.heat_of(tmp_path / "plain", 0.0, 5)
+    assert (heat, why) == (None, "not a git repository")
+
+
+def test_two_same_named_repositories_both_show_as_running():
+    """Two Collections may sync a repository of the same name at once; keyed
+    by name alone, the first to finish erased the other from the line."""
+    live = sourceget.Live(2, stream=io.StringIO())
+    live.start("x", at=0.0, key="/code/x")
+    live.start("x", at=0.0, key="/work/x")
+    live.finish("x", key="/code/x")
+    assert live.snapshot(now=1.0) == [("x", 1.0)]
+
+
+def test_heat_reads_the_current_branch_only(tmp_path, monkeypatch):
     """--all would count a followed upstream's feature branches, inflating
     exactly the repositories with the most open work, not the most merged."""
     calls = history(monkeypatch, {"r": [1]})
-    sourceget.heat_of(Path("/x/r"), __import__("time").time(), 5)
+    sourceget.heat_of(make_repo(tmp_path, "r"), __import__("time").time(), 5)
     assert calls[0][-1] == "HEAD" and "--all" not in calls[0]
 
 

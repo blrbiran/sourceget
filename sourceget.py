@@ -1242,7 +1242,7 @@ def timed_sync(repo: Repo, opts: Options, live: "Live | None" = None) -> Result:
     """
     start = time.monotonic()
     if live:
-        live.start(repo.dir, start)
+        live.start(repo.dir, start, key=repo.path)
     try:
         res = sync_repo(repo, opts)
     except Exception as exc:  # never let one repo take the pool down
@@ -1250,7 +1250,7 @@ def timed_sync(repo: Repo, opts: Options, live: "Live | None" = None) -> Result:
                      path=repo.path, detail=str(exc))
     finally:
         if live:
-            live.finish(repo.dir)
+            live.finish(repo.dir, key=repo.path)
     res.seconds = time.monotonic() - start
     return res
 
@@ -1338,21 +1338,23 @@ class Live:
         self.total = total
         self.stream = sys.stderr if stream is None else stream
         self.active = bool(getattr(self.stream, "isatty", bool)())
-        self.running: dict[str, float] = {}
+        # key -> (name, started). The key defaults to the name, but two
+        # Collections may each sync a repository of the same name at once.
+        self.running: dict[object, tuple[str, float]] = {}
         self.lock = threading.Lock()  # workers write it, the main thread reads
         self.drawn = False
 
-    def start(self, name: str, at: float) -> None:
+    def start(self, name: str, at: float, key: object = None) -> None:
         with self.lock:
-            self.running[name] = at
+            self.running[name if key is None else key] = (name, at)
 
-    def finish(self, name: str) -> None:
+    def finish(self, name: str, key: object = None) -> None:
         with self.lock:
-            self.running.pop(name, None)
+            self.running.pop(name if key is None else key, None)
 
     def snapshot(self, now: float) -> list[tuple[str, float]]:
         with self.lock:
-            items = [(name, now - at) for name, at in self.running.items()]
+            items = [(name, now - at) for name, at in self.running.values()]
         # Longest first, then by name so equal ages do not shuffle each tick.
         items.sort(key=lambda item: (-item[1], item[0]))
         return items
@@ -2017,6 +2019,10 @@ def heat_of(path: Path, now: float, timeout: int) -> tuple[Heat | None, str]:
     that line. Nothing is fetched, so a Tracked repository's Heat is only as
     fresh as its last sync.
     """
+    if not (path / ".git").exists():
+        # Without this, git would walk up and report the history of whatever
+        # repository encloses the directory, as though it were this one's.
+        return None, "not a git repository"
     cutoff = int(now - HEAT_HORIZON_DAYS * DAY)
     rc, out = run_git(["-C", str(path), "log", "--format=%ct",
                        f"--max-age={cutoff}", "HEAD"], None, timeout)
@@ -2026,7 +2032,12 @@ def heat_of(path: Path, now: float, timeout: int) -> tuple[Heat | None, str]:
     weekly = [0] * HEATMAP_WEEKS
     week7 = month30 = 0
     weight = 0.0
-    for line in out.split():
+    for line in out.splitlines():
+        # stderr is folded into the output, so a warning can share it with
+        # the timestamps even on success; it is not a commit.
+        line = line.strip()
+        if not line.isdigit():
+            continue
         # A clock running ahead makes a commit look newer than now; it is
         # simply the newest there is.
         age = max(0.0, (now - int(line)) / DAY)
