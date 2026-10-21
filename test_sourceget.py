@@ -691,8 +691,27 @@ def test_stdout_carries_nothing_but_paths(tmp_path, capsys):
     config = registry_on_disk(tmp_path, tracked=["ccloop", "ccloop-extra"])
     code, out, err = find(capsys, config, "-f", "ccloop")
     assert code == 0
-    assert all(Path(line).is_dir() for line in out)
-    assert err.strip() == "2 matches for 'ccloop', showing all"
+    assert len(out) == 2 and all(Path(line).is_dir() for line in out)
+    # Not even on stderr: the line count says it, and an agent reading both
+    # streams as one had to grep the paths out from under a count line.
+    assert err == ""
+
+
+def test_paths_come_first_when_both_streams_are_read_as_one(tmp_path):
+    """An agent's shell reads stdout and stderr as one stream, and a pipe
+    buffers stdout but not stderr - so without a flush the notes arrived
+    first, on the line a caller takes as the answer."""
+    import subprocess
+    import sys
+    config = registry_on_disk(tmp_path, tracked=["ccloop", "ccloop-extra"])
+    out = subprocess.run(
+        [sys.executable, sourceget.__file__, "find", "cclo", "absent",
+         "-c", str(config)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+    lines = out.splitlines()
+    assert [Path(line).is_dir() for line in lines] == [True, True, False, False]
+    assert lines[2:] == ["no exact match for 'cclo', fell back to fuzzy",
+                         "no match for 'absent'"]
 
 
 def test_a_single_hit_needs_no_commentary(tmp_path, capsys):

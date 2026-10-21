@@ -1598,8 +1598,9 @@ stdout  absolute paths, one per line, and nothing else
          matches: [{name, path, base_dir, synced, remote, query, exact}]}
         name is relative to base_dir; two Collections may each hold one
 stderr  one line per query that fell back, one per query that matched nothing
-        when more than one was asked, one when more than one repository
-        matched; all silent under --json
+        when more than one was asked; all silent under --json. stdout is
+        flushed first, so where the two are read as one stream - an agent's
+        shell, `2>&1` - the paths still come first
 exit    0 every query answered
         1 at least one query matched nothing
         2 unusable Registry, or an empty query
@@ -2209,7 +2210,10 @@ def cmd_find(args: argparse.Namespace) -> int:
     for match_ in matches:
         print(match_.path)
     # stdout stays paths and nothing else: everything printed there is
-    # consumed as one.
+    # consumed as one. Flushed before any note, because a pipe buffers stdout
+    # and not stderr: read as one stream, the notes would otherwise arrive
+    # first and sit on the line a caller takes as the answer.
+    sys.stdout.flush()
     for query in fell_back:
         # Falling back silently would leave the default mode fuzzy in disguise.
         # This line is what separates "this is it" from "this is like it".
@@ -2222,10 +2226,8 @@ def cmd_find(args: argparse.Namespace) -> int:
         # exit code cannot say which of them went unanswered.
         for query in unmatched:
             print(f"no match for {query!r}", file=sys.stderr)
-    if len(matches) > 1:
-        asked = ", ".join(repr(q) for q in args.query)
-        print(f"{len(matches)} matches for {asked}, showing all",
-              file=sys.stderr)
+    # No "N matches" note: the line count already says it, and an agent
+    # reading both streams had to filter it out to get at the paths.
     # Every query has to be answered. Handing back two paths for three
     # questions and calling it success is how a caller ends up acting on a
     # repository it never asked about while the one it needed is missing.

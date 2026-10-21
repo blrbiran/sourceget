@@ -498,9 +498,11 @@ honest — a tree whose only drift is an unconfirmed move still exits `1`, and
 
 Rules of thumb:
 
-- `find` prints **only** paths on stdout. The fallback note, the "no match"
-  note and the "N matches" note go to stderr, and are silenced entirely under
-  `--json` — read `exact` and `unmatched` instead.
+- `find` prints **only** paths on stdout. The fallback note and the "no
+  match" note go to stderr, after the paths even when both streams are read
+  as one (stdout is flushed first), and are silenced entirely under `--json` —
+  read `exact` and `unmatched` instead. There is no count line; count the
+  paths.
 - Do not run plain `scan` from an agent — it asks questions. Use `--json`.
 - `sourceget find X || handle-not-found` is safe: exit `1` is a real answer,
   exit `2` is a broken setup.
