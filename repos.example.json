@@ -13,8 +13,11 @@
       },
 
       "ignored_repos": [
-        "temp",
-        "scratch/spike-2026-07"
+        "temp"
+      ],
+
+      "ignored_dirs": [
+        "scratch"
       ]
     },
 
@@ -25,7 +28,9 @@
         "team-service":            "git@github.com:example/team-service.git"
       },
 
-      "ignored_repos": []
+      "ignored_repos": [],
+
+      "ignored_dirs": []
     }
   }
 }

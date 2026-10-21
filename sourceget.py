@@ -105,6 +105,9 @@ class Collection:
     tracked: dict[str, str]  # directory relative to base_dir -> remote URL
     untracked: dict[str, str]
     ignored: list[str]
+    # Below these the walk does not descend (docs/adr/0006). They silence the
+    # questions about what is there, and nothing else.
+    ignored_dirs: list[str] = field(default_factory=list)
 
     def label(self, identity: str, several: bool) -> str:
         """How scan names a Repository to its owner: bare when there is one
@@ -231,7 +234,8 @@ mkdir -p ~/.sourceget && cat > ~/.sourceget/repos.json <<'JSON'
     "~/code": {
       "tracked_repos": {},
       "untracked_repos": {},
-      "ignored_repos": []
+      "ignored_repos": [],
+      "ignored_dirs": []
     }
   }
 }
@@ -326,7 +330,10 @@ def load_collection(base_raw: object, cfg: object, path: Path) -> Collection:
         tracked=repo_map(cfg, "tracked_repos", path),
         untracked=repo_map(cfg, "untracked_repos", path),
         ignored=repo_list(cfg, "ignored_repos", path),
+        ignored_dirs=repo_list(cfg, "ignored_dirs", path),
     )
+    if len(set(collection.ignored_dirs)) != len(collection.ignored_dirs):
+        die(f"{path}: a directory appears twice in 'ignored_dirs'")
 
     # One directory in two classes gives contradictory answers to "sync it?"
     # and "find it?". Refusing the file beats picking one silently.
@@ -362,7 +369,8 @@ def load_registry(path: Path) -> Registry:
         die(f"{path}: top level must be an object")
 
     if "collections" in cfg:
-        stray = [key for key in ("base_dir", "repos", *CLASS_KEYS) if key in cfg]
+        stray = [key for key in ("base_dir", "repos", *CLASS_KEYS,
+                                 "ignored_dirs") if key in cfg]
         if stray:
             # Two places to put an entry means two answers to where it is.
             die(f"{path}: {', '.join(repr(k) for k in stray)} belong inside a "
@@ -491,7 +499,7 @@ def walk_error(exc: OSError) -> None:
     print(f"warning: cannot read {exc.filename}: {exc}", file=sys.stderr)
 
 
-def walk_repositories(base_dir: Path) -> list[str]:
+def walk_repositories(base_dir: Path, ignored_dirs=()) -> list[str]:
     """Every Repository under Base Dir, as identities relative to it.
 
     Descending stops at a Repository, so Nested Repositories — submodules, git
@@ -502,12 +510,21 @@ def walk_repositories(base_dir: Path) -> list[str]:
 
     Symlinks are not followed: the same checkout under two identities would be
     reported twice, and a link back up the tree would loop.
+
+    An Ignored Dir is not descended into, and is not reported even when it is
+    a Repository itself: it says "do not ask me about anything here". What is
+    classified beneath one is untouched, since nothing else reads this walk to
+    decide what exists (docs/adr/0006).
     """
+    skip = set(ignored_dirs)
     found: list[str] = []
     for root, dirnames, _ in os.walk(base_dir, onerror=walk_error):
         path = Path(root)
         if path == base_dir:
             dirnames.sort()
+            continue
+        if path.relative_to(base_dir).as_posix() in skip:
+            dirnames[:] = []
             continue
         if (path / ".git").exists():  # a worktree's .git is a file
             found.append(path.relative_to(base_dir).as_posix())
@@ -609,15 +626,26 @@ def find_drift(collection: Collection, on_disk: list[str]) -> Drift:
     classified = (set(collection.tracked) | set(collection.untracked)
                   | set(collection.ignored))
     present = set(on_disk)
+    # The walk never reaches inside an Ignored Dir, so absence from it proves
+    # nothing there; an entry beneath one is stale only if it is really gone.
+    unwalked = {d for d in collection.tracked.keys() | collection.untracked.keys()
+                | set(collection.ignored)
+                if beneath(d, collection.ignored_dirs)
+                and (collection.base_dir / d / ".git").exists()}
     return Drift(
         unclassified=[d for d in on_disk if d not in classified],
         stale=[d for d in list(collection.tracked) + list(collection.untracked)
-               + list(collection.ignored) if d not in present],
+               + list(collection.ignored) if d not in present | unwalked],
     )
 
 
+def beneath(identity: str, ignored_dirs: list[str]) -> bool:
+    return any(identity == d or identity.startswith(d + "/")
+               for d in ignored_dirs)
+
+
 def registry_drift(registry: Registry) -> list[tuple[Collection, Drift]]:
-    return [(c, find_drift(c, walk_repositories(c.base_dir)))
+    return [(c, find_drift(c, walk_repositories(c.base_dir, c.ignored_dirs)))
             for c in registry.collections]
 
 
@@ -903,7 +931,10 @@ def dump_registry(registry: Registry) -> str:
         body = (dump_map("tracked_repos", collection.tracked, comma=True) + [""]
                 + dump_map("untracked_repos", collection.untracked, comma=True)
                 + [""]
-                + dump_list("ignored_repos", collection.ignored, comma=False))
+                + dump_list("ignored_repos", collection.ignored, comma=True)
+                + [""]
+                + dump_list("ignored_dirs", collection.ignored_dirs,
+                            comma=False))
         lines.append(f"    {jstr(collection.base_dir_raw)}: {{")
         lines += [f"    {line}" if line else "" for line in body]
         lines.append(f"    }}{',' if i < last else ''}")
@@ -923,6 +954,7 @@ def expected_json(registry: Registry) -> dict:
             # here that is not sorted yet. Comparing against the sorted form
             # is what keeps this a round-trip check rather than an order check.
             "ignored_repos": sorted(c.ignored, key=sort_key),
+            "ignored_dirs": sorted(c.ignored_dirs, key=sort_key),
         }
         for c in registry.collections
     }}
@@ -950,7 +982,7 @@ def write_registry(path: Path, registry: Registry) -> None:
     if bases != sorted(bases, key=sort_key):
         raise ValueError("generated registry did not sort 'collections'")
     for body in parsed["collections"].values():
-        for class_key in CLASS_KEYS:
+        for class_key in (*CLASS_KEYS, "ignored_dirs"):
             keys = list(body[class_key])
             if keys != sorted(keys, key=sort_key):
                 raise ValueError(f"generated registry did not sort '{class_key}'")
@@ -1611,6 +1643,10 @@ way to tell which answers had been recorded.
 
 Entries with nothing on disk are reported and never removed: a Tracked one is
 simply a repository not cloned yet.
+
+A Collection's ignored_dirs are not walked: nothing beneath one is asked
+about, or counted as unclassified by scan or by sync's drift line. Entries
+already classified beneath one are untouched - still found and synced.
 
 With several Collections, each repository is named under its base dir as
 authored, `~/work/stranger`, so it is clear which one an answer lands in. A

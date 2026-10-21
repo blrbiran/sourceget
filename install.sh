@@ -87,7 +87,9 @@ else
 
       "untracked_repos": {},
 
-      "ignored_repos": []
+      "ignored_repos": [],
+
+      "ignored_dirs": []
     }
   }
 }

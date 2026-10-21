@@ -223,7 +223,9 @@ know, one at a time:
 tools/ripgrep  [t]racked / [u]ntracked / [i]gnored / [s]kip?
 ```
 
-`skip` means *ask again next time*; the other three are permanent. Answers are
+`skip` means *ask again next time*; the other three are permanent. A whole
+directory you never want to be asked about goes in `ignored_dirs` by hand —
+see [The Registry](#the-registry). Answers are
 the letter or the whole word — nothing else, so `i don't know` is not read as
 a decision.
 
@@ -300,6 +302,10 @@ two Registries silently coexisting would mean answering from the wrong one.
 
       "ignored_repos": [
         "temp"
+      ],
+
+      "ignored_dirs": [
+        "scratch"
       ]
     },
 
@@ -310,7 +316,9 @@ two Registries silently coexisting would mean answering from the wrong one.
         "team-service":            "git@github.com:example/team-service.git"
       },
 
-      "ignored_repos": []
+      "ignored_repos": [],
+
+      "ignored_dirs": []
     }
   }
 }
@@ -330,6 +338,12 @@ two Registries silently coexisting would mean answering from the wrong one.
   `origin`.
 - Ignored is a bare list: a URL for something never synced and never findable
   is noise.
+- `ignored_dirs` lists directories the walk does not descend into: nothing
+  beneath one is asked about by `scan` or counted as unclassified, which is
+  what a scratch area full of throwaway clones needs. It silences questions
+  and nothing else — an entry already classified beneath one is still found,
+  synced and listed. See
+  [ADR-0006](docs/adr/0006-an-ignored-dir-silences-the-walk-only.md).
 - A directory appearing in two classes of one Collection, or twice in one
   class, is refused outright rather than resolved silently.
 - All three classes, and the Collections themselves, are kept in alphabetical

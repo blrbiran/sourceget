@@ -1558,7 +1558,7 @@ def test_the_single_base_dir_form_is_read_and_rewritten_as_collections(tmp_path)
     written = json.loads(path.read_text(encoding="utf-8"))
     assert written == {"collections": {"~/code": {
         "tracked_repos": {"a": "git@example.com:a.git"},
-        "untracked_repos": {}, "ignored_repos": []}}}
+        "untracked_repos": {}, "ignored_repos": [], "ignored_dirs": []}}}
     assert (tmp_path / "repos.json.bak").read_text(encoding="utf-8") == original
     assert sourceget.load_registry(path) == registry
 
@@ -1695,3 +1695,95 @@ def test_a_move_between_collections_is_offered_and_carries_the_entry(
     registry = sourceget.load_registry(config)
     assert [c.tracked for c in registry.collections] == [
         {}, {"x": "git@example.com:x.git"}]
+
+
+# --------------------------------------------------------------------------
+# ignored dirs
+# --------------------------------------------------------------------------
+
+
+def with_ignored_dirs(tmp_path, ignored_dirs, **classes):
+    base = tmp_path / "base"
+    base.mkdir(exist_ok=True)
+    return write(tmp_path, {"collections": {str(base): {
+        "tracked_repos": classes.get("tracked", {}),
+        "untracked_repos": classes.get("untracked", {}),
+        "ignored_dirs": ignored_dirs,
+    }}})
+
+
+def test_the_walk_does_not_descend_into_an_ignored_dir(tmp_path):
+    """A scratch area fills up with checkouts nobody will classify. Ignored
+    names them one at a time, so each new one came back as unclassified."""
+    make_repo(tmp_path, "scratch/a")
+    make_repo(tmp_path, "scratch/deep/b")
+    make_repo(tmp_path, "kept")
+    assert sourceget.walk_repositories(tmp_path, ["scratch"]) == ["kept"]
+
+
+def test_an_ignored_dir_that_is_a_repository_is_not_reported_either(tmp_path):
+    """It says "do not ask me about anything here", which includes here."""
+    make_repo(tmp_path, "mirror")
+    assert sourceget.walk_repositories(tmp_path, ["mirror"]) == []
+
+
+def test_scan_does_not_ask_about_anything_in_an_ignored_dir(
+        tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted"))
+    config = with_ignored_dirs(tmp_path, ["scratch"])
+    make_repo(tmp_path / "base", "scratch/spike")
+    code, out, _ = scan_run(capsys, config)
+    assert (code, out.strip()) == (0, "nothing to classify")
+
+
+def test_sync_drift_line_is_quiet_about_an_ignored_dir_too(tmp_path, capsys):
+    """sync's drift line shares scan's walk. Silencing scan alone would leave
+    sync nagging about the very checkouts the owner asked not to hear about."""
+    config = with_ignored_dirs(tmp_path, ["scratch"],
+                               tracked={"known": "git@example.com:k.git"})
+    make_repo(tmp_path / "base", "known")
+    make_repo(tmp_path / "base", "scratch/spike")
+    out = sync_run(capsys, config)[1]
+    assert not [line for line in out.splitlines() if line.startswith("drift:")]
+
+
+def test_a_classified_entry_in_an_ignored_dir_still_works(tmp_path, capsys):
+    """The owner chose this over refusing such an entry: the point is to stop
+    the questions, not to reach into decisions already made. It is still
+    found, and not stale - stale asks whether the directory exists, never
+    whether the walk reached it."""
+    config = with_ignored_dirs(tmp_path, ["vendor"],
+                               untracked={"vendor/lib": "git@example.com:l.git"})
+    make_repo(tmp_path / "base", "vendor/lib")
+    code, out, _ = find(capsys, config, "lib")
+    assert (code, out) == (0, [str(tmp_path / "base" / "vendor" / "lib")])
+    code, out, _ = scan_run(capsys, config, "--json")
+    assert json.loads(out)["collections"][0]["stale"] == []
+
+
+def test_an_entry_gone_from_an_ignored_dir_is_still_stale(tmp_path, capsys):
+    """Not being walked is no excuse in the other direction either: an entry
+    whose checkout is really gone is stale wherever it was."""
+    config = with_ignored_dirs(tmp_path, ["vendor"],
+                               untracked={"vendor/lib": "git@example.com:l.git"})
+    _, out, _ = scan_run(capsys, config, "--json")
+    assert json.loads(out)["collections"][0]["stale"] == [
+        {"name": "vendor/lib", "class": "untracked"}]
+
+
+def test_an_ignored_dir_missing_from_disk_is_not_an_error(tmp_path, capsys):
+    config = with_ignored_dirs(tmp_path, ["gone"])
+    assert scan_run(capsys, config, "--json")[0] == 0
+
+
+def test_ignored_dirs_survive_a_rewrite_in_registry_order(tmp_path):
+    path = with_ignored_dirs(tmp_path, ["z", "B", "a"])
+    registry = sourceget.load_registry(path)
+    assert registry.collections[0].ignored_dirs == ["a", "B", "z"]
+    sourceget.write_registry(path, registry)
+    assert sourceget.load_registry(path) == registry
+
+
+@pytest.mark.parametrize("bad", [["x", "x"], ["/abs"], ["../out"], "x"])
+def test_a_malformed_ignored_dirs_is_refused(tmp_path, bad):
+    refuses(with_ignored_dirs(tmp_path, bad))

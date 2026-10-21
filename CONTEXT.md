@@ -37,6 +37,12 @@ A directory under Base Dir that is not a Repository. It is descended into, and
 its name becomes a leading segment of the Repository identities beneath it
 (`loop/`, `writing/`).
 
+**Ignored Dir**:
+A directory a Collection declares the walk must not descend into. It silences
+the questions about what lies beneath, and nothing else: a classified
+Repository inside one is still found, synced and listed.
+_Avoid_: ignored subtree, excluded dir
+
 ### The registry
 
 **Registry**:
@@ -89,9 +95,9 @@ several questions, and one of them naming a Repository says nothing about
 whether another does.
 
 **Registry Order**:
-Alphabetical, ignoring case, in all three classes and among Collections. A
-property of the tool rather than of whoever last edited the file: it is
-imposed both when the Registry is read and when it is written.
+Alphabetical, ignoring case, in all three classes, in Ignored Dirs and among
+Collections. A property of the tool rather than of whoever last edited the
+file: it is imposed both when the Registry is read and when it is written.
 
 **Drift**:
 Disagreement between the Registry and the disk. Always reported, never repaired
@@ -100,8 +106,8 @@ Lookup answered from one is a confident wrong answer.
 
 **Unclassified Repository**:
 Drift in the disk-has-it direction: a Repository on disk absent from all three
-classes of its Collection. Every command that walks the tree reports these;
-only scan resolves them.
+classes of its Collection, and not beneath an Ignored Dir. Every command that
+walks the tree reports these; only scan resolves them.
 _Avoid_: new repo, untracked (that word is taken)
 
 **Stale Entry**:
