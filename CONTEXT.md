@@ -67,6 +67,13 @@ _Avoid_: excluded, skipped
 Never synced, never findable. Scratch and temporary checkouts that must not
 appear in any result.
 
+**Heat**:
+How actively a Repository is being committed to, read from the local history
+of its current branch: commits in the last 7 and 30 days, a heat index that
+weighs each commit of the last 90 days by a 14-day half-life, and a heatmap of
+the last 12 weeks. Only as fresh as the last sync, for a Tracked Repository.
+_Avoid_: activity, popularity
+
 ### Operations
 
 **Lookup**:

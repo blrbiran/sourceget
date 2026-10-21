@@ -1878,3 +1878,107 @@ def test_list_json_is_flat_and_says_where_each_name_is_relative_to(
          "base_dir": str(tmp_path / "work"), "class": "untracked",
          "present": False},
     ]}
+
+
+# --------------------------------------------------------------------------
+# heat
+# --------------------------------------------------------------------------
+
+
+def history(monkeypatch, by_name, now=None):
+    """Stub git log: each repository's commits, as ages in days.
+
+    A name mapped to None is one git cannot read. Every git call is recorded,
+    so a test can check what was asked of it.
+    """
+    now = now or __import__("time").time()
+    calls = []
+
+    def run_git(args, cwd, timeout):
+        calls.append(args)
+        ages = by_name[Path(args[1]).name]
+        if ages is None:
+            return 128, "fatal: your current branch 'main' does not have any commits yet\n"
+        return 0, "".join(f"{int(now - age * 86400)}\n" for age in ages)
+    monkeypatch.setattr(sourceget, "run_git", run_git)
+    return calls
+
+
+def test_heat_counts_rolling_windows_and_weights_recent_work(monkeypatch):
+    """Rolling 7 and 30 days, not calendar ones that reset every Monday. The
+    index halves a commit's weight every 14 days, so a commit today counts
+    twice what one a fortnight old does."""
+    history(monkeypatch, {"r": [0.5, 3, 15, 40, 100]})
+    now = __import__("time").time()
+    heat, why = sourceget.heat_of(Path("/x/r"), now, 5)
+    assert why == ""
+    assert (heat.commits_7d, heat.commits_30d) == (2, 3)
+    expected = sum(0.5 ** (age / 14) for age in [0.5, 3, 15, 40])
+    assert heat.heat == round(expected)
+    # Oldest week first; the 100-day commit is past the 12-week map.
+    assert heat.weekly == [0] * 6 + [1] + [0] * 2 + [1] + [0] + [2]
+
+
+def test_heat_reads_the_current_branch_only(monkeypatch):
+    """--all would count a followed upstream's feature branches, inflating
+    exactly the repositories with the most open work, not the most merged."""
+    calls = history(monkeypatch, {"r": [1]})
+    sourceget.heat_of(Path("/x/r"), __import__("time").time(), 5)
+    assert calls[0][-1] == "HEAD" and "--all" not in calls[0]
+
+
+def test_recent_work_outranks_old_volume(tmp_path, capsys, monkeypatch):
+    """The point is "being developed fast right now": a burst three months
+    ago must not outrank a steady trickle this week."""
+    config = registry_on_disk(tmp_path, tracked=["burst", "steady"],
+                              as_repos=True)
+    history(monkeypatch, {"burst": [80] * 30, "steady": [1, 2, 3, 4]})
+    out = list_run(capsys, config, "--heat")[1].splitlines()
+    assert [line.split()[5] for line in out[1:]] == ["steady", "burst"]
+
+
+def test_list_heat_ranks_unreadable_then_missing_last(tmp_path, capsys, monkeypatch):
+    """A repository whose history could not be read is not a cold one; showing
+    0 would be a confident wrong answer. It says ? and why, on stderr."""
+    config = registry_on_disk(tmp_path, tracked=["cold", "empty", "gone", "hot"],
+                              missing=["gone"], as_repos=True)
+    history(monkeypatch, {"cold": [], "empty": None, "hot": [1]})
+    code, out, err = list_run(capsys, config, "--heat")
+    rows = [line.split() for line in out.splitlines()[1:]]
+    assert code == 0
+    assert [(r[0], r[5]) for r in rows] == [
+        ("1", "hot"), ("0", "cold"), ("?", "empty"), ("-", "gone")]
+    assert out.splitlines()[-1].endswith("missing")
+    assert "empty" in err and "does not have any commits" in err
+
+
+def test_the_heatmap_tells_a_quiet_week_from_a_light_one(monkeypatch):
+    """Scaled to the busiest week in the table, so rows compare; a week with
+    nothing is a dot, so "nothing" never reads as "a little"."""
+    assert sourceget.heatmap([0, 1, 8], 8) == "·▁█"
+    assert sourceget.heatmap([0, 0], 0) == "··"
+
+
+def test_list_json_carries_heat_only_under_heat(tmp_path, capsys, monkeypatch):
+    """Plain --json stays the cheap inventory, by the owner's decision; the
+    fields appear only when --heat paid for them, null where unread."""
+    config = registry_on_disk(tmp_path, tracked=["a", "gone"], missing=["gone"],
+                              as_repos=True)
+    plain = json.loads(list_run(capsys, config, "--json")[1])["repos"]
+    assert all("heat" not in r for r in plain)
+    history(monkeypatch, {"a": [1, 2]})
+    rich = json.loads(list_run(capsys, config, "--json", "--heat")[1])["repos"]
+    assert [(r["name"], r["commits_7d"], r["heat"]) for r in rich] == [
+        ("a", 2, 2), ("gone", None, None)]
+    assert len(rich[0]["weekly"]) == 12 and rich[1]["weekly"] is None
+
+
+def test_list_heat_ranks_across_collections(tmp_path, capsys, monkeypatch):
+    """"Which projects are moving" is one question about all of them, so the
+    ranking is not split by base dir."""
+    config = two_collections(tmp_path,
+                             code={"tracked_repos": {"slow": ""}},
+                             work={"tracked_repos": {"fast": ""}})
+    history(monkeypatch, {"slow": [60], "fast": [1, 1, 1]})
+    rows = json.loads(list_run(capsys, config, "--heat", "--json")[1])["repos"]
+    assert [r["name"] for r in rows] == ["fast", "slow"]

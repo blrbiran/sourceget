@@ -234,8 +234,37 @@ instant. Exit `0` whatever is missing; `2` for an unusable Registry.
 
 | | |
 |---|---|
+| `--heat` | add commit activity and rank by it, hottest first — see below |
 | `--json` | one object: `{"repos": [{name, path, base_dir, class, present}]}`, flat across base dirs |
 | `-c PATH`, `--config PATH` | use this Registry |
+
+**`list --heat`** shows which projects are moving, read from each checkout's
+local history, and ranks every base dir together, hottest first:
+
+```console
+$ sourceget list --heat
+heat  7d  30d  12 weeks      class      name             path
+  41  12   48  ▁▁▂▁▃▂▂▄▅▃▆█  tracked    tools/ripgrep    /Users/you/code/tools/ripgrep
+   6   0    9  ▃▅█▂▁·······  untracked  my-side-project  /Users/you/code/my-side-project
+   -   -    -  -             tracked    ast-grep         /Users/you/code/ast-grep  missing
+```
+
+- `7d` and `30d` are commits in the last 7 and 30 days, rolling windows rather
+  than calendar ones that would reset every Monday.
+- `heat` weighs every commit of the last 90 days by a 14-day half-life and
+  sums them: a commit today counts twice what one a fortnight old does, so a
+  steady trickle this week outranks a burst three months ago.
+- The heatmap is one character a week, oldest first, scaled to the busiest
+  week in the table so rows compare; `·` is a week with no commits.
+- Only the current branch is counted — a followed upstream's feature branches
+  would inflate it — and nothing is fetched, so a Tracked repository is as
+  fresh as its last `sync`.
+- `?` is a checkout whose history git could not read (the reason goes to
+  stderr); it is not shown as cold. Missing entries sort last.
+
+Under `--json`, each repository also carries `commits_7d`, `commits_30d`,
+`heat` and `weekly` (oldest week first), `null` where unread — only with
+`--heat`, so plain `list --json` stays the instant inventory.
 
 ### `sourceget scan`
 

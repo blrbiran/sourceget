@@ -32,6 +32,14 @@ SLOW_SECONDS = 10
 REDRAW_SECONDS = 1.0  # the live region's cadence; a sync is a minutes-long job
 TIMEOUT_RC = 124  # GNU timeout convention; never becomes the script exit code
 
+# Heat (CONTEXT.md). Rolling windows rather than calendar ones, which would
+# drop to zero every Monday and every first of the month.
+DAY = 86400
+HEAT_HALF_LIFE_DAYS = 14
+HEAT_HORIZON_DAYS = 90  # older commits weigh under 1/80 each; not read at all
+HEATMAP_WEEKS = 12
+BARS = "▁▂▃▄▅▆▇█"
+
 CLONED = "cloned"
 UPDATED = "updated"
 UP_TO_DATE = "up-to-date"
@@ -1682,12 +1690,29 @@ in any result is what Ignored means.
 Grouped by Collection, each in Registry Order, Tracked and Untracked side by
 side. No git is run, so it is instant.
 
+--heat adds how actively each one is being committed to, read from the local
+history of its current branch, and ranks every Collection together by it,
+hottest first:
+
+  7d, 30d   commits in the last 7 and 30 days, rolling
+  heat      every commit of the last 90 days weighted by a 14-day half-life,
+            summed and rounded: recent work counts for more than old work
+  12 weeks  one character a week, oldest first, scaled to the busiest week
+            in the table; a dot is a week with no commits
+
+Nothing is fetched, so a Tracked repository's heat is as fresh as its last
+sync. A missing entry shows - and sorts last; one whose history git could not
+read shows ? just before them, with the reason on stderr.
+
 stdout  one header per base dir, then one line per repository:
           class  name  absolute path  [missing]
         with --json, one object:
         {repos: [{name, path, base_dir, class, present}]}
         name is relative to base_dir, as in find --json
-stderr  any fatal error
+        with --heat as well, each also carries commits_7d, commits_30d,
+        heat and weekly (a list, oldest week first), null where unread
+stderr  under --heat, one line per repository whose history was unreadable;
+        any fatal error
 exit    0 listed, even if some entries are missing
         2 unusable Registry
 """
@@ -1786,6 +1811,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict]:
     )
     listing.add_argument("--json", action="store_true",
                          help="print one JSON object instead of a table")
+    listing.add_argument("--heat", action="store_true",
+                         help="add commit activity from local history and "
+                              "rank by it, hottest first (runs git)")
 
     scan = sub.add_parser(
         "scan",
@@ -1971,9 +1999,92 @@ def list_entries(collection: Collection) -> list[Entry]:
     return entries
 
 
+@dataclass
+class Heat:
+    commits_7d: int
+    commits_30d: int
+    heat: int
+    weekly: list[int]  # HEATMAP_WEEKS counts, oldest first
+
+
+def heat_of(path: Path, now: float, timeout: int) -> tuple[Heat | None, str]:
+    """A Repository's Heat from its local history, or why it could not be read.
+
+    The current branch only, not --all: a followed upstream's feature branches
+    would inflate the count, and what is merged to the line being followed is
+    the work that matters. Committer time, which is when a commit landed on
+    that line. Nothing is fetched, so a Tracked repository's Heat is only as
+    fresh as its last sync.
+    """
+    cutoff = int(now - HEAT_HORIZON_DAYS * DAY)
+    rc, out = run_git(["-C", str(path), "log", "--format=%ct",
+                       f"--max-age={cutoff}", "HEAD"], None, timeout)
+    if rc != 0:
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        return None, lines[0].strip() if lines else f"git log exited {rc}"
+    weekly = [0] * HEATMAP_WEEKS
+    week7 = month30 = 0
+    weight = 0.0
+    for line in out.split():
+        # A clock running ahead makes a commit look newer than now; it is
+        # simply the newest there is.
+        age = max(0.0, (now - int(line)) / DAY)
+        if age >= HEAT_HORIZON_DAYS:
+            continue
+        week7 += age < 7
+        month30 += age < 30
+        weight += 0.5 ** (age / HEAT_HALF_LIFE_DAYS)
+        if age < HEATMAP_WEEKS * 7:
+            weekly[HEATMAP_WEEKS - 1 - int(age // 7)] += 1
+    return Heat(week7, month30, round(weight), weekly), ""
+
+
+def heatmap(weekly: list[int], peak: int) -> str:
+    """One character a week. Scaled to the busiest week across every row, so
+    rows compare with one another; a quiet week is a dot, not the lowest bar,
+    so "nothing" and "a little" stay apart."""
+    if peak <= 0:
+        return "·" * len(weekly)
+    return "".join(
+        "·" if n == 0 else BARS[min(len(BARS) - 1, (n * len(BARS) - 1) // peak)]
+        for n in weekly)
+
+
+def read_heat(entries: list[Entry]) -> dict[Path, Heat | None]:
+    """Heat for every present entry, in parallel like sync; None where git
+    could not answer, said on stderr rather than shown as cold."""
+    now = time.time()
+    present = [e for e in entries if e.present]
+    heats: dict[Path, Heat | None] = {}
+    with ThreadPoolExecutor(max_workers=DEFAULT_JOBS) as pool:
+        futures = {pool.submit(heat_of, e.path, now, DEFAULT_TIMEOUT): e
+                   for e in present}
+        for fut, e in futures.items():
+            heat, why = fut.result()
+            heats[e.path] = heat
+            if heat is None:
+                print(f"warning: cannot read the history of {e.path}: {why}",
+                      file=sys.stderr)
+    return heats
+
+
+def heat_order(e: Entry, heats: dict[Path, Heat | None]) -> tuple:
+    """Hottest first; then unreadable, then missing, which have no Heat to
+    rank by; ties alphabetical."""
+    heat = heats.get(e.path)
+    if heat is not None:
+        rank_ = (0, -heat.heat)
+    else:
+        rank_ = (1 if e.present else 2, 0)
+    return (*rank_, sort_key(e.name), str(e.base_dir))
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     registry = load_registry(resolve_config_path(args.config))
     groups = [(c, list_entries(c)) for c in registry.collections]
+    if args.heat:
+        return list_heat([e for _, entries in groups for e in entries],
+                         args.json)
 
     if args.json:
         print(json.dumps({
@@ -1998,6 +2109,62 @@ def cmd_list(args: argparse.Namespace) -> int:
         for e in entries:
             line = f"  {e.cls:<9}  {e.name:<{width}}  {e.path}"
             print(line if e.present else f"{line}  missing")
+    return 0
+
+
+def list_heat(entries: list[Entry], as_json: bool) -> int:
+    """list --heat: one ranking across every Collection, hottest first.
+
+    Not grouped, because "which projects are moving" is one question about
+    all of them; the path says which base dir each lives under.
+    """
+    heats = read_heat(entries)
+    entries.sort(key=lambda e: heat_order(e, heats))
+
+    if as_json:
+        def fields(e: Entry) -> dict:
+            heat = heats.get(e.path)
+            if heat is None:
+                return {"commits_7d": None, "commits_30d": None,
+                        "heat": None, "weekly": None}
+            return {"commits_7d": heat.commits_7d,
+                    "commits_30d": heat.commits_30d,
+                    "heat": heat.heat, "weekly": heat.weekly}
+        print(json.dumps({
+            "repos": [
+                {"name": e.name, "path": str(e.path),
+                 "base_dir": str(e.base_dir), "class": e.cls,
+                 "present": e.present, **fields(e)}
+                for e in entries
+            ],
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    read = [h for h in heats.values() if h]
+    peak = max((n for h in read for n in h.weekly), default=0)
+    width = max((len(e.name) for e in entries), default=0)
+    # Each number column as wide as its widest value: a busy upstream lands
+    # thousands of commits a month.
+    w_heat, w7, w30 = (max([len(title)] + [len(str(getattr(h, attr)))
+                                           for h in read])
+                       for title, attr in (("heat", "heat"), ("7d", "commits_7d"),
+                                           ("30d", "commits_30d")))
+    weeks = f"{HEATMAP_WEEKS} weeks"
+    cols = max(len(weeks), HEATMAP_WEEKS)
+    print(f"{'heat':>{w_heat}}  {'7d':>{w7}}  {'30d':>{w30}}  "
+          f"{weeks:<{cols}}  {'class':<9}  {'name':<{width}}  path")
+    for e in entries:
+        heat = heats.get(e.path)
+        if heat is not None:
+            cells = (f"{heat.heat:>{w_heat}}  {heat.commits_7d:>{w7}}  "
+                     f"{heat.commits_30d:>{w30}}  "
+                     f"{heatmap(heat.weekly, peak):<{cols}}")
+        else:
+            mark = "?" if e.present else "-"
+            cells = (f"{mark:>{w_heat}}  {mark:>{w7}}  {mark:>{w30}}  "
+                     f"{mark:<{cols}}")
+        line = f"{cells}  {e.cls:<9}  {e.name:<{width}}  {e.path}"
+        print(line if e.present else f"{line}  missing")
     return 0
 
 
