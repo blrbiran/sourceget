@@ -243,10 +243,10 @@ local history, and ranks every base dir together, hottest first:
 
 ```console
 $ sourceget list --heat
-heat  7d  30d  12 weeks      class      name             path
-  41  12   48  ▁▁▂▁▃▂▂▄▅▃▆█  tracked    tools/ripgrep    /Users/you/code/tools/ripgrep
-   6   0    9  ▃▅█▂▁·······  untracked  my-side-project  /Users/you/code/my-side-project
-   -   -    -  -             tracked    ast-grep         /Users/you/code/ast-grep  missing
+heat  7d  30d  last 12 weeks   class      name             path
+  41  12   48  │▃▃▄▃▆▄▄▆▇▆██│  tracked    tools/ripgrep    /Users/you/code/tools/ripgrep
+   6   0    9  │▆▇█▄▃       │  untracked  my-side-project  /Users/you/code/my-side-project
+   -   -    -  -               tracked    ast-grep         /Users/you/code/ast-grep  missing
 ```
 
 - `7d` and `30d` are commits in the last 7 and 30 days, rolling windows rather
@@ -254,8 +254,10 @@ heat  7d  30d  12 weeks      class      name             path
 - `heat` weighs every commit of the last 90 days by a 14-day half-life and
   sums them: a commit today counts twice what one a fortnight old does, so a
   steady trickle this week outranks a burst three months ago.
-- The heatmap is one character a week, oldest first, scaled to the busiest
-  week in the table so rows compare; `·` is a week with no commits.
+- The heatmap is one character a week, oldest first, between two `│`; a
+  blank is a week with no commits, and any commit at all is at least `▁`.
+  Heights are logarithmic up to the busiest week in the table, so rows
+  compare and one busy upstream does not flatten every other row.
 - Only the current branch is counted — a followed upstream's feature branches
   would inflate it — and nothing is fetched, so a Tracked repository is as
   fresh as its last `sync`.

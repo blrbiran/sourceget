@@ -1976,6 +1976,13 @@ def test_heat_reads_the_current_branch_only(tmp_path, monkeypatch):
     assert calls[0][-1] == "HEAD" and "--all" not in calls[0]
 
 
+def heat_row_name(line: str) -> str:
+    """The name column of a list --heat row, read from the right: the heatmap
+    may hold spaces, the name and path in these tests never do."""
+    fields = line.split()
+    return fields[-3] if fields[-1] == "missing" else fields[-2]
+
+
 def test_recent_work_outranks_old_volume(tmp_path, capsys, monkeypatch):
     """The point is "being developed fast right now": a burst three months
     ago must not outrank a steady trickle this week."""
@@ -1983,7 +1990,7 @@ def test_recent_work_outranks_old_volume(tmp_path, capsys, monkeypatch):
                               as_repos=True)
     history(monkeypatch, {"burst": [80] * 30, "steady": [1, 2, 3, 4]})
     out = list_run(capsys, config, "--heat")[1].splitlines()
-    assert [line.split()[5] for line in out[1:]] == ["steady", "burst"]
+    assert [heat_row_name(line) for line in out[1:]] == ["steady", "burst"]
 
 
 def test_list_heat_ranks_unreadable_then_missing_last(tmp_path, capsys, monkeypatch):
@@ -1993,19 +2000,44 @@ def test_list_heat_ranks_unreadable_then_missing_last(tmp_path, capsys, monkeypa
                               missing=["gone"], as_repos=True)
     history(monkeypatch, {"cold": [], "empty": None, "hot": [1]})
     code, out, err = list_run(capsys, config, "--heat")
-    rows = [line.split() for line in out.splitlines()[1:]]
+    lines = out.splitlines()[1:]
     assert code == 0
-    assert [(r[0], r[5]) for r in rows] == [
+    assert [(line.split()[0], heat_row_name(line)) for line in lines] == [
         ("1", "hot"), ("0", "cold"), ("?", "empty"), ("-", "gone")]
     assert out.splitlines()[-1].endswith("missing")
+    # The frame means "history was read"; ? and - stand alone.
+    assert ["│" in line for line in lines] == [True, True, False, False]
     assert "empty" in err and "does not have any commits" in err
 
 
+def test_list_heat_header_names_the_window_over_its_column(tmp_path, capsys,
+                                                          monkeypatch):
+    """"12 weeks" said neither which way time runs nor what a character is;
+    the header must also sit over the frame, or the column reads as shifted."""
+    config = registry_on_disk(tmp_path, tracked=["a"], as_repos=True)
+    history(monkeypatch, {"a": [1]})
+    header, row = list_run(capsys, config, "--heat")[1].splitlines()
+    assert header.index("last 12 weeks") == row.index("│")
+    assert header.index("class") == row.index("tracked")
+
+
 def test_the_heatmap_tells_a_quiet_week_from_a_light_one(monkeypatch):
-    """Scaled to the busiest week in the table, so rows compare; a week with
-    nothing is a dot, so "nothing" never reads as "a little"."""
-    assert sourceget.heatmap([0, 1, 8], 8) == "·▁█"
-    assert sourceget.heatmap([0, 0], 0) == "··"
+    """A week with nothing is blank, by the owner's choice, and the frame is
+    what keeps quiet weeks at the end of a row countable; any commit at all
+    is at least the lowest bar, so "nothing" never reads as "a little"."""
+    assert sourceget.heatmap([0, 1, 8], 8) == "│ ▃█│"
+    assert sourceget.heatmap([1, 0, 0], 1) == "│█  │"
+    assert sourceget.heatmap([0, 0], 0) == "│  │"
+
+
+def test_the_heatmap_is_logarithmic_so_small_projects_have_a_shape(monkeypatch):
+    """One busy upstream sets the peak for every row. Scaled linearly, a
+    personal project's 1 and 10 commits a week would both be the lowest bar;
+    on a log scale they differ, the peak is still the top, and there is no
+    fixed ceiling for an agent-driven repository to pin at."""
+    row = sourceget.heatmap([1, 10, 100, 3000], 3000)
+    assert row == "│▁▃▅█│"
+    assert sourceget.heatmap([5000], 5000) == "│█│"
 
 
 def test_list_json_carries_heat_only_under_heat(tmp_path, capsys, monkeypatch):

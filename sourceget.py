@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import math
 import os
 import re
 import shutil
@@ -1700,8 +1701,10 @@ hottest first:
   7d, 30d   commits in the last 7 and 30 days, rolling
   heat      every commit of the last 90 days weighted by a 14-day half-life,
             summed and rounded: recent work counts for more than old work
-  12 weeks  one character a week, oldest first, scaled to the busiest week
-            in the table; a dot is a week with no commits
+  last 12 weeks
+            one character a week, oldest first, between two bars; blank is
+            a week with no commits, and the height is logarithmic up to the
+            busiest week in the table
 
 Nothing is fetched, so a Tracked repository's heat is as fresh as its last
 sync. A missing entry shows - and sorts last; one whose history git could not
@@ -2052,14 +2055,20 @@ def heat_of(path: Path, now: float, timeout: int) -> tuple[Heat | None, str]:
 
 
 def heatmap(weekly: list[int], peak: int) -> str:
-    """One character a week. Scaled to the busiest week across every row, so
-    rows compare with one another; a quiet week is a dot, not the lowest bar,
-    so "nothing" and "a little" stay apart."""
-    if peak <= 0:
-        return "·" * len(weekly)
-    return "".join(
-        "·" if n == 0 else BARS[min(len(BARS) - 1, (n * len(BARS) - 1) // peak)]
-        for n in weekly)
+    """One character a week, framed so trailing quiet weeks stay countable.
+
+    A quiet week is blank, and any commit at all is at least the lowest bar,
+    so "nothing" and "a little" stay apart. The scale is logarithmic up to
+    the busiest week across every row: rows still compare, yet one busy
+    upstream does not flatten every personal project to the lowest bar, and
+    there is no fixed ceiling for an agent's commit rate to pin at.
+    """
+    def bar(n: int) -> str:
+        if n <= 0:
+            return " "
+        level = math.ceil(len(BARS) * math.log1p(n) / math.log1p(peak))
+        return BARS[min(len(BARS), max(1, level)) - 1]
+    return "│" + "".join(bar(n) for n in weekly) + "│"
 
 
 def read_heat(entries: list[Entry]) -> dict[Path, Heat | None]:
@@ -2161,8 +2170,8 @@ def list_heat(entries: list[Entry], as_json: bool) -> int:
                                            for h in read])
                        for title, attr in (("heat", "heat"), ("7d", "commits_7d"),
                                            ("30d", "commits_30d")))
-    weeks = f"{HEATMAP_WEEKS} weeks"
-    cols = max(len(weeks), HEATMAP_WEEKS)
+    weeks = f"last {HEATMAP_WEEKS} weeks"
+    cols = max(len(weeks), HEATMAP_WEEKS + 2)  # the frame
     print(f"{'heat':>{w_heat}}  {'7d':>{w7}}  {'30d':>{w30}}  "
           f"{weeks:<{cols}}  {'class':<9}  {'name':<{width}}  path")
     for e in entries:

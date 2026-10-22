@@ -87,6 +87,7 @@ table is only a map to it.
 | `list` never shows Ignored; there is no `--all` | `sourceget help list` |
 | Heat: rolling windows, HEAD only, half-life 14d over 90d, `--heat` both shows and sorts, `--json` carries heat only with `--heat` | CONTEXT.md "Heat", commit message, tests |
 | No `--paths` flag on `find`; stdout already is only paths | commit message |
+| Heatmap: a quiet week is a blank inside a `│` frame (no frame on `?`/`-` rows), header `last 12 weeks`, heights logarithmic up to the table's busiest week — no fixed ceiling | `heatmap()` docstring, tests |
 | Sync timeout stays 600s per git command | this file |
 
 ## Choices made without the owner, for review
@@ -99,8 +100,6 @@ them with a small commit.
   `find --json`), not nested per Collection.
 - `list --heat` text output is one ranking across Collections, not grouped.
 - Heat uses committer time (`%ct`), i.e. when a commit landed on the branch.
-- Heatmap: `·` for a zero week; bars scaled to the busiest week in the whole
-  table so rows compare.
 - A checkout with no readable history shows `?` (reason on stderr), ranked
   after readable ones and before missing ones.
 - An entry in `ignored_dirs` that is itself a repository is not reported
